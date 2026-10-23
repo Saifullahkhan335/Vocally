@@ -1,0 +1,102 @@
+import Foundation
+import os
+import WhisperKit
+
+private let log = Logger(subsystem: "com.saifullahkhan.vocally", category: "transcription")
+
+/// Owns the local Whisper model: downloading, loading and transcribing.
+actor Transcriber {
+    private var whisper: WhisperKit?
+    private(set) var loadedModelID: String?
+    private var requestedModelID: String?
+
+    nonisolated static func localFolder(for modelID: String) -> URL {
+        AppPaths.models
+            .appendingPathComponent("models/argmaxinc/whisperkit-coreml", isDirectory: true)
+            .appendingPathComponent(modelID, isDirectory: true)
+    }
+
+    /// True only when every part's weights are on disk: an interrupted download leaves the folders behind
+    /// without them, and such a model fails to load until the download is finished.
+    nonisolated static func isDownloaded(_ modelID: String) -> Bool {
+        let folder = localFolder(for: modelID)
+        return ["AudioEncoder", "MelSpectrogram", "TextDecoder"].allSatisfy { part in
+            let weights = folder.appendingPathComponent("\(part).mlmodelc/weights/weight.bin")
+            return FileManager.default.fileExists(atPath: weights.path)
+        }
+    }
+
+    nonisolated static func deleteModel(_ modelID: String) throws {
+        try FileManager.default.removeItem(at: localFolder(for: modelID))
+    }
+
+    /// Downloads the model if needed, then loads it into memory.
+    func load(modelID: String, onProgress: @escaping @Sendable (Double) -> Void) async throws {
+        if loadedModelID == modelID, whisper != nil { return }
+        whisper = nil
+        loadedModelID = nil
+        requestedModelID = modelID
+
+        let folder: URL
+        if Self.isDownloaded(modelID) {
+            folder = Self.localFolder(for: modelID)
+        } else {
+            folder = try await WhisperKit.download(variant: modelID, downloadBase: AppPaths.models) { progress in
+                onProgress(progress.fractionCompleted)
+            }
+        }
+
+        let config = WhisperKitConfig(
+            modelFolder: folder.path,
+            tokenizerFolder: AppPaths.models,
+            verbose: false,
+            logLevel: .error,
+            prewarm: false,
+            load: true,
+            download: false
+        )
+        let loaded = try await WhisperKit(config)
+        // A newer load may have started while this one was suspended; don't let a stale model win.
+        guard requestedModelID == modelID else { throw CancellationError() }
+        whisper = loaded
+        loadedModelID = modelID
+    }
+
+    func transcribe(_ samples: [Float], language: String?) async throws -> String {
+        guard let whisper else { throw TranscriberError.notLoaded }
+        let options = DecodingOptions(
+            task: .transcribe,
+            language: language,
+            temperature: 0,
+            usePrefillPrompt: language != nil,
+            detectLanguage: language == nil,
+            skipSpecialTokens: true,
+            withoutTimestamps: true
+        )
+        let results = try await whisper.transcribe(audioArray: samples, decodeOptions: options)
+        if let timings = results.first?.timings {
+            log.notice("""
+            \(Double(samples.count) / 16_000, format: .fixed(precision: 1)) s of audio took \(timings.fullPipeline, format: .fixed(precision: 2)) s: \
+            encoding \(timings.encoding, format: .fixed(precision: 2)) s, decoding \(timings.decodingLoop, format: .fixed(precision: 2)) s \
+            at \(timings.tokensPerSecond, format: .fixed(precision: 0)) tokens/s, \(Int(timings.totalDecodingFallbacks)) retries
+            """)
+        }
+        let text = results.map(\.text).joined(separator: " ")
+        return Self.clean(text)
+    }
+
+    /// Strips Whisper artifacts such as "[BLANK_AUDIO]" and collapses whitespace.
+    static func clean(_ text: String) -> String {
+        var out = text.replacingOccurrences(of: #"\[[A-Z_ ]+\]|\([a-z ]+\)"#, with: "", options: .regularExpression)
+        out = out.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        return out.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+enum TranscriberError: LocalizedError {
+    case notLoaded
+
+    var errorDescription: String? {
+        "The speech model isn't loaded yet."
+    }
+}

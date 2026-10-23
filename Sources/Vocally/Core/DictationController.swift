@@ -1,0 +1,384 @@
+import AppKit
+import os
+import SwiftUI
+
+private let log = Logger(subsystem: "com.saifullahkhan.vocally", category: "dictation")
+
+/// Central app state: wires the hotkey, recorder, transcriber, history and text insertion together.
+@MainActor
+final class DictationController: ObservableObject {
+    enum Phase: Equatable {
+        case idle
+        case loadingModel(Double)
+        case ready
+        case recording
+        case transcribing
+        case failed(String)
+
+        var isBusy: Bool {
+            switch self {
+            case .loadingModel, .transcribing: true
+            default: false
+            }
+        }
+    }
+
+    /// Where a recording was started from; only hotkey and menu bar dictation paste into other apps.
+    enum Origin {
+        case hotkey
+        case menuBar
+        case window
+    }
+
+    @Published private(set) var phase: Phase = .idle
+    @Published private(set) var level: Float = 0
+    @Published private(set) var lastText: String = ""
+    @Published private(set) var lastNotice: String?
+    /// The words heard so far while recording, for the floating pill.
+    @Published private(set) var liveText = ""
+    @Published private(set) var micGranted = AudioRecorder.permissionGranted
+    @Published private(set) var accessibilityGranted = TextInserter.hasAccessibility
+    @Published private(set) var downloadedModels: Set<String> = []
+
+    private static let defaults = UserDefaults.standard
+
+    @Published var modelID = defaults.string(forKey: PrefKey.model) ?? WhisperModel.defaultID {
+        didSet {
+            Self.defaults.set(modelID, forKey: PrefKey.model)
+            if oldValue != modelID { Task { await loadModel() } }
+        }
+    }
+    @Published var hotkeyID = defaults.string(forKey: PrefKey.hotkey) ?? HotkeyPreset.defaultID {
+        didSet {
+            Self.defaults.set(hotkeyID, forKey: PrefKey.hotkey)
+            hotkeys.register(HotkeyPreset.named(hotkeyID))
+        }
+    }
+    @Published var hotkeyMode = defaults.string(forKey: PrefKey.hotkeyMode) ?? HotkeyMode.holdToTalk.rawValue {
+        didSet { Self.defaults.set(hotkeyMode, forKey: PrefKey.hotkeyMode) }
+    }
+    @Published var doubleTapFn = defaults.object(forKey: PrefKey.doubleTapFn) as? Bool ?? true {
+        didSet {
+            Self.defaults.set(doubleTapFn, forKey: PrefKey.doubleTapFn)
+            updateFnMonitor(askForAccess: true)
+        }
+    }
+    @Published var languageID = defaults.string(forKey: PrefKey.language) ?? "auto" {
+        didSet { Self.defaults.set(languageID, forKey: PrefKey.language) }
+    }
+    @Published var autoPaste = defaults.object(forKey: PrefKey.autoPaste) as? Bool ?? true {
+        didSet { Self.defaults.set(autoPaste, forKey: PrefKey.autoPaste) }
+    }
+    @Published var restoreClipboard = defaults.object(forKey: PrefKey.restoreClipboard) as? Bool ?? true {
+        didSet { Self.defaults.set(restoreClipboard, forKey: PrefKey.restoreClipboard) }
+    }
+    @Published var playSounds = defaults.object(forKey: PrefKey.playSounds) as? Bool ?? true {
+        didSet { Self.defaults.set(playSounds, forKey: PrefKey.playSounds) }
+    }
+    @Published var showOverlay = defaults.object(forKey: PrefKey.showOverlay) as? Bool ?? true {
+        didSet { Self.defaults.set(showOverlay, forKey: PrefKey.showOverlay) }
+    }
+    @Published var livePreview = defaults.object(forKey: PrefKey.livePreview) as? Bool ?? true {
+        didSet { Self.defaults.set(livePreview, forKey: PrefKey.livePreview) }
+    }
+
+    let history = HistoryStore()
+
+    private let recorder = AudioRecorder()
+    private let transcriber = Transcriber()
+    private let hotkeys = HotkeyManager()
+    private let fnMonitor = DoubleTapMonitor()
+    private lazy var overlay = OverlayController(controller: self)
+    private var origin: Origin = .hotkey
+    /// The app that was frontmost when dictation started; the transcript is pasted back into it.
+    private var targetApp: NSRunningApplication?
+    /// The most recently active app other than Vocally. Opening the menu bar panel makes Vocally active,
+    /// so dictation started from there pastes into this app instead.
+    private var lastOtherApp: NSRunningApplication?
+    private var recordingStarted: Date?
+    private var liveTranscription: LiveTranscription?
+    private var permissionTimer: Timer?
+    private var promptedForAccessibility = false
+    /// Whether the selected model finished loading, so recording can go ahead after an unrelated failure.
+    private var modelLoaded = false
+
+    var hotkey: HotkeyPreset { HotkeyPreset.named(hotkeyID) }
+    var model: WhisperModel { WhisperModel.named(modelID) }
+    var mode: HotkeyMode { HotkeyMode(rawValue: hotkeyMode) ?? .holdToTalk }
+    var languageCode: String? { SpokenLanguage.all.first { $0.id == languageID }?.code }
+
+    var statusText: String {
+        switch phase {
+        case .idle: "Starting…"
+        case .loadingModel(let p): p > 0 && p < 1 ? "Downloading \(model.name) model… \(Int(p * 100))%" : "Loading \(model.name) model…"
+        case .ready: "Ready — \(mode == .holdToTalk ? "hold" : "press") \(hotkey.label)\(doubleTapFn ? " or double-press Fn" : "") to dictate"
+        case .recording: "Listening…"
+        case .transcribing: "Transcribing…"
+        case .failed(let message): message
+        }
+    }
+
+    var menuBarSymbol: String {
+        switch phase {
+        case .recording: "mic.fill"
+        case .transcribing, .loadingModel: "waveform"
+        case .failed: "mic.slash"
+        default: "mic"
+        }
+    }
+
+    init() {
+        recorder.onLevel = { [weak self] value in self?.level = value }
+        hotkeys.onPress = { [weak self] in Task { @MainActor in self?.hotkeyPressed() } }
+        hotkeys.onRelease = { [weak self] in Task { @MainActor in self?.hotkeyReleased() } }
+        hotkeys.register(hotkey)
+        fnMonitor.onDoubleTap = { [weak self] in Task { @MainActor in self?.toggleRecording(from: .hotkey) } }
+        updateFnMonitor(askForAccess: false)
+        refreshDownloadedModels()
+
+        lastOtherApp = Self.otherApp(NSWorkspace.shared.frontmostApplication)
+        _ = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let app = Self.otherApp(note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication) else { return }
+            MainActor.assumeIsolated { self?.lastOtherApp = app }
+        }
+
+        // Permissions can change in System Settings while the app is running.
+        permissionTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.refreshPermissions() }
+        }
+
+        Task {
+            micGranted = await AudioRecorder.requestPermission()
+            // Pasting and the Fn shortcut need it, so ask now rather than after a dictation fails to paste.
+            if autoPaste || doubleTapFn, !accessibilityGranted { requestAccessibility() }
+            await loadModel()
+        }
+    }
+
+    // MARK: - Model
+
+    func loadModel() async {
+        let id = modelID
+        phase = .loadingModel(0)
+        modelLoaded = false
+        do {
+            try await transcriber.load(modelID: id) { progress in
+                Task { @MainActor [weak self] in
+                    guard let self, case .loadingModel = self.phase else { return }
+                    self.phase = .loadingModel(progress)
+                }
+            }
+            guard id == modelID else { return }
+            refreshDownloadedModels()
+            modelLoaded = true
+            phase = .ready
+        } catch {
+            guard id == modelID else { return }
+            refreshDownloadedModels()
+            phase = .failed("Couldn't load model: \(error.localizedDescription)")
+        }
+    }
+
+    func deleteModel(_ id: String) {
+        guard id != modelID else { return }
+        try? Transcriber.deleteModel(id)
+        refreshDownloadedModels()
+    }
+
+    func refreshDownloadedModels() {
+        downloadedModels = Set(WhisperModel.all.map(\.id).filter(Transcriber.isDownloaded))
+    }
+
+    // MARK: - Permissions
+
+    func refreshPermissions() {
+        micGranted = AudioRecorder.permissionGranted
+        let trusted = TextInserter.hasAccessibility
+        // Watching the keyboard works as soon as access is granted, even before the restart below.
+        if trusted, doubleTapFn { fnMonitor.start() }
+        if trusted, !accessibilityGranted, Bundle.main.bundleURL.pathExtension == "app" {
+            // macOS can keep rejecting simulated keystrokes from a process that started without access,
+            // so restart once access is granted. Wait until no recording or model load is in progress.
+            if phase != .recording, !phase.isBusy { relaunch() }
+            return
+        }
+        accessibilityGranted = trusted
+    }
+
+    func requestMicrophone() {
+        Task {
+            micGranted = await AudioRecorder.requestPermission()
+            if !micGranted { TextInserter.openMicrophoneSettings() }
+        }
+    }
+
+    func requestAccessibility() {
+        promptedForAccessibility = true
+        guard !TextInserter.hasAccessibility else { return refreshPermissions() }
+        // A leftover entry from an earlier build looks switched on in System Settings but is ignored;
+        // clear it so the switch the user turns on is the one that counts.
+        TextInserter.resetAccessibility()
+        TextInserter.requestAccessibility()
+        TextInserter.openAccessibilitySettings()
+    }
+
+    /// Quits and starts a fresh copy of the app once this one has exited (so the hotkey is free again).
+    private func relaunch() {
+        let shell = Process()
+        shell.executableURL = URL(fileURLWithPath: "/bin/sh")
+        shell.arguments = [
+            "-c",
+            "while /bin/kill -0 \(ProcessInfo.processInfo.processIdentifier) 2>/dev/null; do /bin/sleep 0.2; done; /usr/bin/open \"$0\"",
+            Bundle.main.bundlePath,
+        ]
+        guard (try? shell.run()) != nil else { return }
+        NSApp.terminate(nil)
+    }
+
+    /// Starts or stops watching for a double-press of Fn, which needs Accessibility access. Without it the
+    /// app asks for access, and watching starts once it's granted.
+    private func updateFnMonitor(askForAccess: Bool) {
+        guard doubleTapFn else { return fnMonitor.stop() }
+        if !fnMonitor.start(), askForAccess { requestAccessibility() }
+    }
+
+    private static func otherApp(_ app: NSRunningApplication?) -> NSRunningApplication? {
+        app?.processIdentifier == ProcessInfo.processInfo.processIdentifier ? nil : app
+    }
+
+    // MARK: - Recording
+
+    private func hotkeyPressed() {
+        switch mode {
+        case .holdToTalk:
+            startRecording(from: .hotkey)
+        case .toggle:
+            phase == .recording ? stopRecording() : startRecording(from: .hotkey)
+        }
+    }
+
+    private func hotkeyReleased() {
+        if mode == .holdToTalk, phase == .recording { stopRecording() }
+    }
+
+    func toggleRecording(from origin: Origin) {
+        phase == .recording ? stopRecording() : startRecording(from: origin)
+    }
+
+    func startRecording(from origin: Origin) {
+        guard phase == .ready || isFailedButLoaded else {
+            // Say why nothing happens, e.g. the model is still downloading.
+            if phase != .transcribing { notify(statusText, flash: true) }
+            return
+        }
+        guard micGranted else {
+            requestMicrophone()
+            fail("Microphone access is needed. Enable it in System Settings.")
+            return
+        }
+        do {
+            try recorder.start()
+        } catch {
+            fail("Couldn't start recording: \(error.localizedDescription)")
+            return
+        }
+        self.origin = origin
+        let frontmost = Self.otherApp(NSWorkspace.shared.frontmostApplication)
+        switch origin {
+        case .hotkey: targetApp = frontmost
+        case .menuBar: targetApp = frontmost ?? lastOtherApp
+        case .window: targetApp = nil
+        }
+        recordingStarted = Date()
+        lastNotice = nil
+        liveText = ""
+        phase = .recording
+        // The preview keeps the model busy while recording, so only run it when the pill is there to show it.
+        let preview: ((String) -> Void)? = showOverlay && livePreview ? { [weak self] text in
+            withAnimation(.smooth(duration: 0.2)) { self?.liveText = text }
+        } : nil
+        liveTranscription = LiveTranscription(recorder: recorder, transcriber: transcriber, language: languageCode, onPreview: preview)
+        if playSounds { NSSound(named: "Tink")?.play() }
+        if showOverlay { overlay.show() }
+    }
+
+    func stopRecording() {
+        guard phase == .recording else { return }
+        let samples = recorder.stop()
+        let duration = Date().timeIntervalSince(recordingStarted ?? Date())
+        let live = liveTranscription
+        liveTranscription = nil
+        if playSounds { NSSound(named: "Pop")?.play() }
+
+        // Ignore accidental taps shorter than ~0.3 s.
+        guard samples.count > 16_000 * 3 / 10 else {
+            live?.cancel()
+            overlay.hide()
+            phase = .ready
+            return
+        }
+
+        phase = .transcribing
+        let stopped = Date()
+        Task {
+            do {
+                let text: String
+                if let live {
+                    text = try await live.finish(with: samples)
+                } else {
+                    text = try await transcriber.transcribe(samples, language: languageCode)
+                }
+                log.notice("\(duration, format: .fixed(precision: 1)) s dictation ready \(Date().timeIntervalSince(stopped), format: .fixed(precision: 2)) s after stopping")
+                overlay.hide()
+                phase = .ready
+                deliver(text, duration: duration)
+            } catch {
+                overlay.hide()
+                fail("Transcription failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private var isFailedButLoaded: Bool {
+        if case .failed = phase { return modelLoaded } else { return false }
+    }
+
+    private func deliver(_ text: String, duration: TimeInterval) {
+        guard !text.isEmpty else {
+            notify("No speech detected.", flash: true)
+            return
+        }
+        lastText = text
+        history.add(Transcript(id: UUID(), text: text, date: Date(), duration: duration, modelID: modelID))
+
+        // Never paste into Vocally itself; when it was frontmost there's no target text field.
+        if origin != .window, autoPaste, let target = targetApp, !target.isTerminated {
+            let needsActivation = NSWorkspace.shared.frontmostApplication != target
+            if needsActivation { target.activate() }
+            let pasted = TextInserter.insert(text, restoreClipboard: restoreClipboard, after: needsActivation ? 0.3 : 0.08)
+            log.notice("Paste into \(target.bundleIdentifier ?? "unknown app", privacy: .public): \(pasted ? "sent ⌘V" : "blocked, no Accessibility access", privacy: .public)")
+            if !pasted {
+                accessibilityGranted = false
+                notify("Copied to clipboard — press ⌘V. Turn on Vocally in Accessibility settings to paste automatically.", flash: true)
+                if !promptedForAccessibility { requestAccessibility() }
+            }
+        } else {
+            TextInserter.copy(text)
+            notify("Copied to clipboard.")
+        }
+    }
+
+    /// Shows a message in the window and menu bar; with `flash`, also briefly on screen, since dictation is
+    /// usually started while another app is in front.
+    private func notify(_ message: String, flash: Bool = false) {
+        lastNotice = message
+        if flash, showOverlay { overlay.flash(message) }
+    }
+
+    private func fail(_ message: String) {
+        phase = .failed(message)
+        if showOverlay { overlay.flash(message) }
+    }
+}

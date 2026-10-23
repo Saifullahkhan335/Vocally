@@ -1,0 +1,78 @@
+import ServiceManagement
+import SwiftUI
+
+struct SettingsView: View {
+    @EnvironmentObject var controller: DictationController
+    @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
+
+    var body: some View {
+        Form {
+            Section {
+                Picker("Global hotkey", selection: $controller.hotkeyID) {
+                    ForEach(HotkeyPreset.all) { Text($0.label).tag($0.id) }
+                }
+                Picker("Behavior", selection: $controller.hotkeyMode) {
+                    ForEach(HotkeyMode.allCases) { Text($0.label).tag($0.rawValue) }
+                }
+                Toggle(isOn: $controller.doubleTapFn) {
+                    Text("Double-press fn \(Image(systemName: "globe")) to start, and again to stop")
+                }
+            } header: {
+                Text("Shortcut")
+            } footer: {
+                footnote("Shortcuts work in every app. If a single fn press also opens the emoji picker or switches your input language, set System Settings → Keyboard → “Press \(Image(systemName: "globe")) key to” → “Do Nothing”.")
+            }
+
+            Section {
+                Picker("Model", selection: $controller.modelID) {
+                    ForEach(WhisperModel.all) { Text("\($0.name) (\($0.size))").tag($0.id) }
+                }
+                .disabled(controller.phase.isBusy || controller.phase == .recording)
+                Picker("Spoken language", selection: $controller.languageID) {
+                    ForEach(SpokenLanguage.all) { Text($0.name).tag($0.id) }
+                }
+            } header: {
+                Text("Transcription")
+            } footer: {
+                footnote("Larger models are more accurate but take longer. A new model downloads the first time you pick it.")
+            }
+
+            Section {
+                Toggle("Paste into the active app automatically", isOn: $controller.autoPaste)
+                Toggle("Restore my clipboard after pasting", isOn: $controller.restoreClipboard)
+                    .disabled(!controller.autoPaste)
+            } header: {
+                Text("Output")
+            } footer: {
+                footnote("When pasting is off, or Vocally doesn't have Accessibility access, your words are copied to the clipboard instead.")
+            }
+
+            Section("Feedback") {
+                Toggle("Play start/stop sounds", isOn: $controller.playSounds)
+                Toggle("Show floating indicator while recording", isOn: $controller.showOverlay)
+                Toggle("Show my words in the indicator as I speak", isOn: $controller.livePreview)
+                    .disabled(!controller.showOverlay)
+            }
+
+            Section("General") {
+                Toggle("Launch Vocally at login", isOn: $launchAtLogin)
+                    .onChange(of: launchAtLogin) { _, enabled in
+                        do {
+                            if enabled { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+                        } catch {
+                            launchAtLogin = SMAppService.mainApp.status == .enabled
+                        }
+                    }
+                PermissionsList(compact: false)
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func footnote(_ text: LocalizedStringKey) -> some View {
+        Text(text)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
