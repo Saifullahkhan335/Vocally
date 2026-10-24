@@ -234,12 +234,15 @@ final class DictationController: ObservableObject {
     }
 
     /// Quits and starts a fresh copy of the app once this one has exited (so the hotkey is free again).
+    /// `open -n`: for up to a second after the process exits, Launch Services can still list it as running,
+    /// and a plain `open` then launches nothing. The loop has already waited for the exit, so -n never
+    /// makes a second copy.
     private func relaunch() {
         let shell = Process()
         shell.executableURL = URL(fileURLWithPath: "/bin/sh")
         shell.arguments = [
             "-c",
-            "while /bin/kill -0 \(ProcessInfo.processInfo.processIdentifier) 2>/dev/null; do /bin/sleep 0.2; done; /usr/bin/open \"$0\"",
+            "while /bin/kill -0 \(ProcessInfo.processInfo.processIdentifier) 2>/dev/null; do /bin/sleep 0.2; done; /usr/bin/open -n \"$0\"",
             Bundle.main.bundlePath,
         ]
         guard (try? shell.run()) != nil else { return }
