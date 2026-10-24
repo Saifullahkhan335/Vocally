@@ -62,9 +62,11 @@ actor Transcriber {
         loadedModelID = modelID
     }
 
-    func transcribe(_ samples: [Float], language: String?) async throws -> String {
+    /// Transcribes `samples`. `prompt` is what was said just before, if anything: Whisper reads the end of it as
+    /// context, so the text carries on in the same style, with punctuation and capitals, instead of starting over.
+    func transcribe(_ samples: [Float], language: String?, prompt: String = "") async throws -> String {
         guard let whisper else { throw TranscriberError.notLoaded }
-        let options = DecodingOptions(
+        var options = DecodingOptions(
             task: .transcribe,
             language: language,
             temperature: 0,
@@ -73,6 +75,13 @@ actor Transcriber {
             skipSpecialTokens: true,
             withoutTimestamps: true
         )
+        if !prompt.isEmpty, let tokenizer = whisper.tokenizer {
+            let tokens = tokenizer.encode(text: " " + prompt.suffix(200)).filter { $0 < tokenizer.specialTokens.specialTokenBegin }
+            // Whisper only reads a prompt when its starting tokens are filled in up front. Each prompt token
+            // costs a decoder step, and the last dozen or so words are enough to carry the style over.
+            options.usePrefillPrompt = true
+            options.promptTokens = Array(tokens.suffix(16))
+        }
         let results = try await whisper.transcribe(audioArray: samples, decodeOptions: options)
         if let timings = results.first?.timings {
             log.notice("""
