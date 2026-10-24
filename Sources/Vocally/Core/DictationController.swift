@@ -393,7 +393,7 @@ final class DictationController: ObservableObject {
 
     private func deliver(_ text: String, duration: TimeInterval) {
         guard !text.isEmpty else {
-            notify("No speech detected.", flash: true)
+            notify("No speech detected.", flash: true, symbol: "waveform.slash")
             return
         }
         lastText = text
@@ -417,10 +417,10 @@ final class DictationController: ObservableObject {
     }
 
     /// Shows a message in the window and menu bar; with `flash`, also briefly on screen, since dictation is
-    /// usually started while another app is in front.
-    private func notify(_ message: String, flash: Bool = false) {
+    /// usually started while another app is in front. `symbol` overrides the pill's icon for the message.
+    private func notify(_ message: String, flash: Bool = false, symbol: String? = nil) {
         lastNotice = message
-        if flash, showOverlay { overlay.flash(message) }
+        if flash, showOverlay { overlay.flash(message, symbol: symbol) }
     }
 
     private func fail(_ message: String) {

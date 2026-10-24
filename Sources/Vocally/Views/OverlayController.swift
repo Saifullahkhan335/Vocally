@@ -1,70 +1,125 @@
 import AppKit
+import Combine
 import SwiftUI
 
-/// A small floating pill near the bottom of the screen that shows recording state, and the words as they're
-/// heard, without stealing focus from the app being dictated into.
+/// A small floating pill near the bottom of the screen that shows recording state, with the words as they're heard
+/// in a card above it, without stealing focus from the app being dictated into. It's on the screen the pointer is on.
 @MainActor
 final class OverlayController {
-    /// Room around the pill for its shadow. Above it, the panel leaves space for the pill to grow into.
-    private static let margin: CGFloat = 24
-    private static let panelSize = NSSize(width: OverlayView.wideWidth + 2 * margin, height: 180)
+    /// Room around the pill and the card for their shadows. Above the pill, the panel leaves space for the card.
+    private static let margin: CGFloat = 28
+    /// How far the pill sits above the bottom of the screen, or the top of the Dock: low, so it covers as little
+    /// as possible of what's being written.
+    private static let bottomGap: CGFloat = 12
+    private static let panelSize = NSSize(width: OverlayView.cardWidth + 2 * margin, height: 250)
+    /// The pill springs up into place; leaving is quicker than arriving, so it gets out of the way.
+    private static let entrance = Animation.spring(duration: 0.32, bounce: 0.18)
+    private static let exitDuration: TimeInterval = 0.18
 
     private var panel: NSPanel?
     private var hideWork: DispatchWorkItem?
-    /// While the pill is up, lets the panel take clicks only when the pointer is over the pill.
+    /// Takes the panel off the screen once the pill has faded out.
+    private var removeWork: DispatchWorkItem?
+    /// While the pill is up, moves it to whichever screen the pointer goes to, and lets the panel take clicks
+    /// only when the pointer is over the pill or the card.
     private var mouseTimer: Timer?
-    private var message: String? {
-        didSet { model.message = message }
-    }
+    /// Whether the pointer is over the pill or the card; a message stays up while it is.
+    private var pointerInside = false
+    private var isPresented = false
     private let model = OverlayModel()
+    private var subscriptions: Set<AnyCancellable> = []
     private unowned let controller: DictationController
 
     init(controller: DictationController) {
         self.controller = controller
+        controller.$level
+            .sink { [weak self] level in MainActor.assumeIsolated { self?.model.add(level) } }
+            .store(in: &subscriptions)
+        controller.$phase
+            .sink { [weak self] phase in MainActor.assumeIsolated { self?.model.follow(phase) } }
+            .store(in: &subscriptions)
     }
 
     func show() {
         // Recording takes over the pill from any message still on screen.
         hideWork?.cancel()
-        message = nil
+        model.message = nil
+        model.startRecording()
         present()
     }
 
     private func present() {
+        removeWork?.cancel()
         let panel = panel ?? makePanel()
         self.panel = panel
         position(panel)
-        panel.ignoresMouseEvents = true
-        panel.orderFrontRegardless()
+        isPresented = true
+        if panel.isVisible {
+            withAnimation(Self.entrance) { model.isShown = true }
+        } else {
+            panel.ignoresMouseEvents = true
+            panel.orderFrontRegardless()
+            // Let the panel draw the pill hidden first, so that it animates in.
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isPresented else { return }
+                withAnimation(Self.entrance) { self.model.isShown = true }
+            }
+        }
         mouseTimer?.invalidate()
         mouseTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.updateMouseEvents() }
+            MainActor.assumeIsolated {
+                guard let self, let panel = self.panel else { return }
+                self.position(panel)
+                self.updateMouseEvents()
+            }
         }
     }
 
-    /// The panel is larger than the pill, and its transparent part would otherwise catch clicks meant for
-    /// the app underneath.
+    /// The panel is larger than the pill and the card, and its transparent part would otherwise catch clicks meant
+    /// for the app underneath.
     private func updateMouseEvents() {
         guard let panel, let host = panel.contentView else { return }
-        let pill = panel.convertToScreen(host.convert(model.pillFrame, to: nil))
-        let over = pill.contains(NSEvent.mouseLocation)
-        if panel.ignoresMouseEvents == over { panel.ignoresMouseEvents = !over }
+        let pointer = NSEvent.mouseLocation
+        pointerInside = [model.pillFrame, model.cardFrame].contains { frame in
+            !frame.isEmpty && panel.convertToScreen(host.convert(frame, to: nil)).contains(pointer)
+        }
+        if panel.ignoresMouseEvents == pointerInside { panel.ignoresMouseEvents = !pointerInside }
     }
 
     func hide() {
         hideWork?.cancel()
         mouseTimer?.invalidate()
         mouseTimer = nil
-        message = nil
-        panel?.orderOut(nil)
+        pointerInside = false
+        isPresented = false
+        guard let panel, panel.isVisible else { return }
+        panel.ignoresMouseEvents = true
+        withAnimation(.easeIn(duration: Self.exitDuration)) { model.isShown = false }
+        removeWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.isPresented else { return }
+            panel.orderOut(nil)
+            // Only now, so a message doesn't turn back into the recording controls while it fades out.
+            self.model.message = nil
+        }
+        removeWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.exitDuration, execute: work)
     }
 
-    /// Briefly shows a message in the pill, e.g. when the transcript couldn't be pasted.
-    func flash(_ text: String, for seconds: TimeInterval = 4) {
+    /// Briefly shows a message in the pill, e.g. when the transcript couldn't be pasted. Its icon follows the app's
+    /// state unless `symbol` names one. It stays up while the pointer is over it, so it can be read to the end.
+    func flash(_ text: String, symbol: String? = nil, for seconds: TimeInterval? = nil) {
         hideWork?.cancel()
-        message = text
+        model.message = Notice(text, symbol: symbol, phase: controller.phase)
         present()
-        let work = DispatchWorkItem { [weak self] in self?.hide() }
+        hide(after: seconds ?? Notice.readingTime(of: text))
+    }
+
+    private func hide(after seconds: TimeInterval) {
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            if self.pointerInside { self.hide(after: 1) } else { self.hide() }
+        }
         hideWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
     }
@@ -79,38 +134,127 @@ final class OverlayController {
         panel.level = .statusBar
         panel.isOpaque = false
         panel.backgroundColor = .clear
-        // The pill changes size inside the panel, so it draws its own shadow to match.
+        // The pill and the card change size inside the panel, so they draw their own shadows to match.
         panel.hasShadow = false
         panel.ignoresMouseEvents = true
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         let host = ClickThroughHostingView(rootView: OverlayView()
             .environmentObject(controller)
             .environmentObject(model)
-            .padding(Self.margin)
+            .padding([.horizontal, .top], Self.margin)
+            .padding(.bottom, Self.bottomGap)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom))
         host.sizingOptions = []
         panel.contentView = host
         return panel
     }
 
+    /// Puts the pill on the screen the pointer is on, the one the user is working on: click on another screen
+    /// while speaking and the pill moves there. It doesn't follow the pointer around within a screen.
+    /// (`NSScreen.main` isn't reliably that screen for an app in the background.)
     private func position(_ panel: NSPanel) {
-        guard let screen = NSScreen.main else { return }
+        let pointer = NSEvent.mouseLocation
+        guard let screen = NSScreen.screens.first(where: { NSMouseInRect(pointer, $0.frame, false) }) ?? NSScreen.main
+        else { return }
         let frame = screen.visibleFrame
         let size = panel.frame.size
-        // The pill's bottom edge stays 80 pt above the bottom of the screen, and it grows upwards from there.
-        panel.setFrameOrigin(NSPoint(x: frame.midX - size.width / 2, y: frame.minY + 80 - Self.margin))
+        // The panel stands on the bottom of the screen, or on the Dock, with the pill just above that edge; the card
+        // grows upwards above the pill.
+        let origin = NSPoint(x: frame.midX - size.width / 2, y: frame.minY)
+        if panel.frame.origin != origin { panel.setFrameOrigin(origin) }
     }
 }
 
 @MainActor
 private final class OverlayModel: ObservableObject {
-    @Published var message: String?
-    /// Where the pill is in the panel's content view, which the mouse handling reads.
+    /// Shown in the pill in place of the recording controls.
+    @Published var message: Notice?
+    /// The pill fades and grows in when it's shown, and fades out before the panel goes.
+    @Published var isShown = false
+    /// Set while the transcript is being made. It stays set as the pill fades out afterwards, so the pill doesn't
+    /// switch back to listening on its way out.
+    @Published private(set) var transcribing = false
+    /// The input levels for the waveform, oldest first.
+    @Published private(set) var levels: [LevelSample] = []
+    @Published private(set) var startedAt = Date()
+    private var nextID = 0
+    /// Where the pill and the card are in the panel's content view, which the mouse handling reads.
     var pillFrame: CGRect = .zero
+    var cardFrame: CGRect = .zero
+
+    init() { levels = silence() }
+
+    func startRecording() {
+        startedAt = Date()
+        transcribing = false
+        levels = silence()
+    }
+
+    func add(_ level: Float) {
+        levels.removeFirst()
+        levels.append(LevelSample(id: nextID, level: level))
+        nextID += 1
+    }
+
+    func follow(_ phase: DictationController.Phase) {
+        switch phase {
+        case .recording: transcribing = false
+        case .transcribing: transcribing = true
+        default: break
+        }
+    }
+
+    private func silence() -> [LevelSample] {
+        let first = nextID
+        nextID += Waveform.count
+        return (first..<nextID).map { LevelSample(id: $0, level: 0) }
+    }
+}
+
+private struct LevelSample: Identifiable {
+    let id: Int
+    let level: Float
+}
+
+/// A message shown in the pill, with an icon for what kind of message it is.
+private struct Notice: Equatable {
+    enum Tone { case info, waiting, warning }
+
+    let text: String
+    let symbol: String
+    let tone: Tone
+
+    /// A problem gets a warning sign and waiting for the model an hourglass. Other messages are mostly about the
+    /// clipboard, unless `symbol` says otherwise.
+    init(_ text: String, symbol: String?, phase: DictationController.Phase) {
+        self.text = text
+        switch phase {
+        case .failed:
+            tone = .warning
+            self.symbol = symbol ?? "exclamationmark.triangle.fill"
+        case .idle, .loadingModel:
+            tone = .waiting
+            self.symbol = symbol ?? "hourglass"
+        default:
+            tone = .info
+            self.symbol = symbol ?? "doc.on.clipboard"
+        }
+    }
+
+    /// Long enough to read the message, at about four words a second after a moment to notice it.
+    static func readingTime(of text: String) -> TimeInterval {
+        max(3, 1.5 + Double(text.split(separator: " ").count) / 4)
+    }
 }
 
 private struct OverlayView: View {
-    static let wideWidth: CGFloat = 400
+    static let cardWidth: CGFloat = 320
+    static let pillWidth: CGFloat = 168
+    static let pillHeight: CGFloat = 32
+    /// The badge at the start of the pill (the red microphone, or the spinner while transcribing), centred in the
+    /// pill's rounded end.
+    static let badgeSize: CGFloat = 22
+    private static let morph = Animation.spring(duration: 0.3, bounce: 0.1)
 
     @EnvironmentObject var controller: DictationController
     @EnvironmentObject var model: OverlayModel
@@ -120,51 +264,158 @@ private struct OverlayView: View {
     private var words: String { model.message == nil ? controller.liveText : "" }
 
     var body: some View {
-        content
-            .font(.system(size: 13, weight: .medium))
-            .padding(.horizontal, 18)
-            .padding(.vertical, words.isEmpty ? 0 : 14)
-            .frame(width: width, height: words.isEmpty ? height : nil, alignment: words.isEmpty ? .center : .leading)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: cornerRadius))
-            .overlay(RoundedRectangle(cornerRadius: cornerRadius).strokeBorder(.white.opacity(0.15)))
-            .shadow(color: .black.opacity(0.25), radius: 10, y: 3)
-            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { model.pillFrame = $0 }
+        VStack(spacing: Theme.Spacing.sm) {
+            if !words.isEmpty {
+                caption
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.96, anchor: .bottom)))
+            }
+            pill
+        }
+        .animation(Self.morph, value: model.transcribing)
+        .opacity(model.isShown ? 1 : 0)
+        .scaleEffect(model.isShown || reduceMotion ? 1 : 0.9, anchor: .bottom)
+        .offset(y: model.isShown || reduceMotion ? 0 : 8)
+    }
+
+    /// The words as they're heard. They dim while the final transcript is being made.
+    private var caption: some View {
+        LiveWords(text: words)
+            .foregroundStyle(.primary.opacity(model.transcribing ? 0.6 : 1))
+            .padding(.horizontal, 14)
+            .padding(.top, 12 - LiveWords.fade)
+            .padding(.bottom, 12)
+            .frame(width: Self.cardWidth, alignment: .leading)
+            .hudSurface(RoundedRectangle(cornerRadius: Self.pillHeight / 2, style: .continuous))
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { model.cardFrame = $0 }
+            .onDisappear { model.cardFrame = .zero }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(words)
+    }
+
+    private var pill: some View {
+        ZStack {
+            if let message = model.message {
+                NoticeView(notice: message)
+            } else if model.transcribing {
+                transcribingStatus
+            } else {
+                listeningControls
+            }
+        }
+        .hudSurface(RoundedRectangle(cornerRadius: Self.pillHeight / 2, style: .continuous))
+        .animation(Self.morph, value: model.message)
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { model.pillFrame = $0 }
+    }
+
+    private var listeningControls: some View {
+        HStack(spacing: 6) {
+            FinishButton { controller.stopRecording() }
+            Waveform(samples: model.levels)
+            Text(model.startedAt, style: .timer)
+                .font(.system(size: 12, weight: .medium).monospacedDigit())
+                // Not `.secondary`, which is too faint to read on the frosted surface.
+                .foregroundStyle(.primary.opacity(0.8))
+                .accessibilityLabel(Text("Recording time \(Text(model.startedAt, style: .timer))"))
+                // A new timer for each recording; one carried over ticks on the old one's schedule, up to a second late.
+                .id(model.startedAt)
+            CancelButton { controller.cancel() }
+        }
+        .frame(width: Self.pillWidth, height: Self.pillHeight)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Listening")
+    }
+
+    private var transcribingStatus: some View {
+        HStack(spacing: 6) {
+            ProgressView()
+                .controlSize(.small)
+                .frame(width: Self.badgeSize, height: Self.badgeSize)
+                .background(.primary.opacity(0.07), in: Circle())
+                .frame(width: Self.pillHeight, height: Self.pillHeight)
+            Text("Transcribing…")
+                .font(.system(size: 12, weight: .medium))
+            Spacer(minLength: 0)
+            CancelButton { controller.cancel() }
+        }
+        .frame(width: Self.pillWidth, height: Self.pillHeight)
+        .accessibilityElement(children: .contain)
+    }
+}
+
+private struct NoticeView: View {
+    let notice: Notice
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 9) {
+            icon
+                .font(.system(size: 13, weight: .semibold))
+                .accessibilityHidden(true)
+            Text(notice.text)
+                .font(.system(size: 13, weight: .medium))
+                .lineLimit(4)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 14)
+        // A one-line message is as tall as the pill.
+        .padding(.vertical, Theme.Spacing.sm)
+        .accessibilityElement(children: .combine)
     }
 
     @ViewBuilder
-    private var content: some View {
-        if let message = model.message {
-            HStack(spacing: 10) {
-                Image(systemName: "doc.on.clipboard").foregroundStyle(.orange)
-                Text(message).lineLimit(3).fixedSize(horizontal: false, vertical: true)
-            }
-        } else {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 10) {
-                    if controller.phase == .transcribing {
-                        ProgressView().controlSize(.small)
-                        Text("Transcribing…")
-                    } else {
-                        Image(systemName: "mic.fill")
-                            .foregroundStyle(Theme.recordingTint)
-                            .symbolEffect(.pulse, isActive: !reduceMotion)
-                        LevelBars(level: controller.level)
-                        Text("Listening")
-                    }
-                    Spacer(minLength: 0)
-                    CancelButton { controller.cancel() }
-                }
-                .frame(height: 22)
-                if !words.isEmpty {
-                    LiveWords(text: words)
-                }
-            }
+    private var icon: some View {
+        let image = Image(systemName: notice.symbol)
+        switch notice.tone {
+        case .info: image.foregroundStyle(Theme.brand)
+        case .waiting: image.foregroundStyle(.orange)
+        case .warning: image.symbolRenderingMode(.multicolor)
         }
     }
+}
 
-    private var width: CGFloat { model.message != nil ? 380 : words.isEmpty ? 220 : Self.wideWidth }
-    private var height: CGFloat { model.message != nil ? 72 : 52 }
-    private var cornerRadius: CGFloat { words.isEmpty ? 26 : 18 }
+private extension View {
+    /// The frosted surface of the pill and the card, with a fine rim that separates it from what's underneath.
+    func hudSurface(_ shape: some InsettableShape) -> some View {
+        modifier(HUDSurface(shape: shape))
+    }
+}
+
+private struct HUDSurface<S: InsettableShape>: ViewModifier {
+    let shape: S
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    func body(content: Content) -> some View {
+        content
+            .background {
+                shape.fill(.regularMaterial)
+                // A wash of the window colour keeps the surface neutral over colourful apps, so the words and the
+                // waveform stay easy to read.
+                shape.fill(Color(nsColor: .windowBackgroundColor).opacity(0.4))
+            }
+            .overlay(shape.strokeBorder(.primary.opacity(contrast == .increased ? 0.4 : 0.1)))
+            .shadow(color: .black.opacity(0.22), radius: 8, y: 3)
+    }
+}
+
+/// The red recording badge. Clicking it finishes the dictation, as the shortcut does; on hover it shows a stop sign.
+private struct FinishButton: View {
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: hovering ? "stop.fill" : "mic.fill")
+                .font(.system(size: hovering ? 8 : 10, weight: .bold))
+                .foregroundStyle(.white)
+                .contentTransition(.symbolEffect(.replace))
+                .frame(width: OverlayView.badgeSize, height: OverlayView.badgeSize)
+                .background(Theme.recording, in: Circle())
+                .pillEnd()
+        }
+        .buttonStyle(PillButtonStyle())
+        .onHover { hovering = $0 }
+        .help("Finish dictation")
+        .accessibilityLabel("Finish dictation")
+    }
 }
 
 /// Discards the dictation; Esc does the same.
@@ -175,16 +426,36 @@ private struct CancelButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: "xmark")
-                .font(.system(size: 10, weight: .bold))
+                .font(.system(size: 9, weight: .bold))
                 .foregroundStyle(hovering ? .primary : .secondary)
-                .frame(width: 22, height: 22)
-                .background(.primary.opacity(hovering ? 0.15 : 0.08), in: Circle())
-                .contentShape(Circle())
+                .frame(width: 20, height: 20)
+                .background(.primary.opacity(hovering ? 0.14 : 0.07), in: Circle())
+                .pillEnd()
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PillButtonStyle())
         .onHover { hovering = $0 }
+        .animation(Theme.Motion.quick, value: hovering)
         .help("Cancel (Esc)")
         .accessibilityLabel("Cancel dictation")
+    }
+}
+
+private extension View {
+    /// Centres a button in the pill's rounded end, so it sits evenly inside the curve, and lets the whole end take
+    /// the click: a target bigger than the button looks.
+    func pillEnd() -> some View {
+        frame(width: OverlayView.pillHeight, height: OverlayView.pillHeight)
+            .contentShape(Circle())
+    }
+}
+
+/// Dims and shrinks a little while pressed.
+private struct PillButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(configuration.isPressed ? 0.75 : 1)
+            .scaleEffect(configuration.isPressed ? 0.9 : 1)
+            .animation(Theme.Motion.quick, value: configuration.isPressed)
     }
 }
 
@@ -193,58 +464,88 @@ private final class ClickThroughHostingView<Content: View>: NSHostingView<Conten
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
-/// The words heard so far, newest at the bottom. Once they fill three lines, older ones scroll out of view.
+/// The input level over the last second and a half, newest on the right, so it's clear the microphone hears you.
+private struct Waveform: View {
+    static let count = 18
+    let samples: [LevelSample]
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Theme.brand
+            .mask {
+                HStack(spacing: 2) {
+                    ForEach(samples) { sample in
+                        Capsule().frame(width: 2, height: Self.height(for: sample.level))
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                // Slide along by one bar in the time until the next level comes in.
+                .animation(reduceMotion ? nil : .linear(duration: 0.085), value: samples.last?.id)
+            }
+            // Older levels fade out to the left.
+            .mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.35)],
+                                 startPoint: .leading, endPoint: .trailing))
+            .frame(height: 16)
+            .accessibilityHidden(true)
+    }
+
+    /// Quiet input still shows as a row of dots; speech fills most of the height.
+    private static func height(for level: Float) -> CGFloat {
+        3 + 13 * CGFloat(min(1, pow(level, 0.75) * 1.15))
+    }
+}
+
+/// The words heard so far, newest at the bottom. Once they fill five lines, older ones scroll out of view at the
+/// top, fading out.
 private struct LiveWords: View {
+    /// How much of the line above shows as it fades out, once the text is longer than five lines.
+    static let fade: CGFloat = 10
     let text: String
 
     var body: some View {
-        BottomLines {
+        BottomLines(extra: Self.fade) {
             Text(Self.tail(of: text))
-            Text(verbatim: "1\n2\n3").hidden()
+            Text(verbatim: "1\n2\n3\n4\n5").hidden()
         }
         .font(.system(size: 13))
+        .lineSpacing(4)
         .contentTransition(.identity)
-        .clipped()
+        .mask {
+            VStack(spacing: 0) {
+                // Just a hint of the line above, so it doesn't compete with the five below.
+                LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black.opacity(0.25), location: 0.6),
+                                       .init(color: .black, location: 1)],
+                               startPoint: .top, endPoint: .bottom)
+                    .frame(height: Self.fade)
+                Color.black
+            }
+        }
     }
 
     /// The end of a long text from a word boundary on, still more than fits.
     private static func tail(of text: String) -> String {
-        guard text.count > 300 else { return text }
-        let tail = text.suffix(300)
+        guard text.count > 400 else { return text }
+        let tail = text.suffix(400)
         guard let space = tail.firstIndex(where: \.isWhitespace) else { return String(tail) }
         return String(tail[tail.index(after: space)...])
     }
 }
 
-/// Lays out its first subview in full but is no taller than its second, hidden one, and shows the bottom of the
-/// first: a text that keeps growing stays on its newest lines.
+/// Lays out its first subview in full, shows the bottom of it no taller than its second, hidden one, plus `extra`
+/// points above: a text that keeps growing stays on its newest lines. The extra room is empty until the text
+/// is taller than the limit.
 private struct BottomLines: Layout {
+    var extra: CGFloat = 0
+
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         let full = subviews[0].sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
         let limit = subviews[1].sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
-        return CGSize(width: full.width, height: min(full.height, limit.height))
+        return CGSize(width: full.width, height: min(full.height, limit.height) + extra)
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         let unlimited = ProposedViewSize(width: proposal.width, height: nil)
         subviews[0].place(at: CGPoint(x: bounds.minX, y: bounds.maxY), anchor: .bottomLeading, proposal: unlimited)
         subviews[1].place(at: bounds.origin, proposal: unlimited)
-    }
-}
-
-struct LevelBars: View {
-    var level: Float
-    private let weights: [Float] = [0.5, 0.8, 1.0, 0.7, 0.45]
-
-    var body: some View {
-        HStack(spacing: 3) {
-            ForEach(weights.indices, id: \.self) { i in
-                Capsule()
-                    .fill(Theme.brand)
-                    .frame(width: 3, height: CGFloat(4 + 18 * min(1, level * weights[i] * 1.4)))
-            }
-        }
-        .frame(height: 22)
-        .animation(.easeOut(duration: 0.08), value: level)
     }
 }
