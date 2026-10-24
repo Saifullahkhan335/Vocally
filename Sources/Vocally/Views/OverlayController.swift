@@ -11,6 +11,8 @@ final class OverlayController {
 
     private var panel: NSPanel?
     private var hideWork: DispatchWorkItem?
+    /// While the pill is up, lets the panel take clicks only when the pointer is over the pill.
+    private var mouseTimer: Timer?
     private var message: String? {
         didSet { model.message = message }
     }
@@ -32,11 +34,27 @@ final class OverlayController {
         let panel = panel ?? makePanel()
         self.panel = panel
         position(panel)
+        panel.ignoresMouseEvents = true
         panel.orderFrontRegardless()
+        mouseTimer?.invalidate()
+        mouseTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.updateMouseEvents() }
+        }
+    }
+
+    /// The panel is larger than the pill, and its transparent part would otherwise catch clicks meant for
+    /// the app underneath.
+    private func updateMouseEvents() {
+        guard let panel, let host = panel.contentView else { return }
+        let pill = panel.convertToScreen(host.convert(model.pillFrame, to: nil))
+        let over = pill.contains(NSEvent.mouseLocation)
+        if panel.ignoresMouseEvents == over { panel.ignoresMouseEvents = !over }
     }
 
     func hide() {
         hideWork?.cancel()
+        mouseTimer?.invalidate()
+        mouseTimer = nil
         message = nil
         panel?.orderOut(nil)
     }
@@ -65,7 +83,7 @@ final class OverlayController {
         panel.hasShadow = false
         panel.ignoresMouseEvents = true
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
-        let host = NSHostingView(rootView: OverlayView()
+        let host = ClickThroughHostingView(rootView: OverlayView()
             .environmentObject(controller)
             .environmentObject(model)
             .padding(Self.margin)
@@ -87,6 +105,8 @@ final class OverlayController {
 @MainActor
 private final class OverlayModel: ObservableObject {
     @Published var message: String?
+    /// Where the pill is in the panel's content view, which the mouse handling reads.
+    var pillFrame: CGRect = .zero
 }
 
 private struct OverlayView: View {
@@ -108,6 +128,7 @@ private struct OverlayView: View {
             .background(.regularMaterial, in: RoundedRectangle(cornerRadius: cornerRadius))
             .overlay(RoundedRectangle(cornerRadius: cornerRadius).strokeBorder(.white.opacity(0.15)))
             .shadow(color: .black.opacity(0.25), radius: 10, y: 3)
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { model.pillFrame = $0 }
     }
 
     @ViewBuilder
@@ -130,6 +151,8 @@ private struct OverlayView: View {
                         LevelBars(level: controller.level)
                         Text("Listening")
                     }
+                    Spacer(minLength: 0)
+                    CancelButton { controller.cancel() }
                 }
                 .frame(height: 22)
                 if !words.isEmpty {
@@ -142,6 +165,32 @@ private struct OverlayView: View {
     private var width: CGFloat { model.message != nil ? 380 : words.isEmpty ? 220 : Self.wideWidth }
     private var height: CGFloat { model.message != nil ? 72 : 52 }
     private var cornerRadius: CGFloat { words.isEmpty ? 26 : 18 }
+}
+
+/// Discards the dictation; Esc does the same.
+private struct CancelButton: View {
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "xmark")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(hovering ? .primary : .secondary)
+                .frame(width: 22, height: 22)
+                .background(.primary.opacity(hovering ? 0.15 : 0.08), in: Circle())
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .help("Cancel (Esc)")
+        .accessibilityLabel("Cancel dictation")
+    }
+}
+
+/// Lets the first click on the pill press its button, even though the panel never becomes key.
+private final class ClickThroughHostingView<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
 /// The words heard so far, newest at the bottom. Once they fill three lines, older ones scroll out of view.

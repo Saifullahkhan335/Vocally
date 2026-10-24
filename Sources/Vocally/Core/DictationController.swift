@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import os
 import SwiftUI
 
@@ -30,7 +31,9 @@ final class DictationController: ObservableObject {
         case window
     }
 
-    @Published private(set) var phase: Phase = .idle
+    @Published private(set) var phase: Phase = .idle {
+        didSet { updateEscapeKey() }
+    }
     @Published private(set) var level: Float = 0
     @Published private(set) var lastText: String = ""
     @Published private(set) var lastNotice: String?
@@ -87,6 +90,11 @@ final class DictationController: ObservableObject {
     private let recorder = AudioRecorder()
     private let transcriber = Transcriber()
     private let hotkeys = HotkeyManager()
+    /// Esc cancels dictation. It's only taken over while recording or transcribing, so it works as usual otherwise.
+    private let escapeKey = HotkeyManager(id: 2)
+    private var escapeKeyRegistered = false
+    /// The transcription in progress, so it can be cancelled.
+    private var transcription: Task<Void, Never>?
     private let fnMonitor = DoubleTapMonitor()
     private lazy var overlay = OverlayController(controller: self)
     private var origin: Origin = .hotkey
@@ -132,6 +140,7 @@ final class DictationController: ObservableObject {
         hotkeys.onPress = { [weak self] in Task { @MainActor in self?.hotkeyPressed() } }
         hotkeys.onRelease = { [weak self] in Task { @MainActor in self?.hotkeyReleased() } }
         hotkeys.register(hotkey)
+        escapeKey.onPress = { [weak self] in Task { @MainActor in self?.cancel() } }
         fnMonitor.onDoubleTap = { [weak self] in Task { @MainActor in self?.toggleRecording(from: .hotkey) } }
         updateFnMonitor(askForAccess: false)
         refreshDownloadedModels()
@@ -304,6 +313,36 @@ final class DictationController: ObservableObject {
         if showOverlay { overlay.show() }
     }
 
+    /// Throws away the current recording, or the transcription in progress, without pasting anything.
+    func cancel() {
+        switch phase {
+        case .recording:
+            _ = recorder.stop()
+            liveTranscription?.cancel()
+            liveTranscription = nil
+        case .transcribing:
+            transcription?.cancel()
+            transcription = nil
+        default:
+            return
+        }
+        log.notice("Dictation cancelled")
+        overlay.hide()
+        phase = .ready
+        if playSounds { NSSound(named: "Funk")?.play() }
+    }
+
+    private func updateEscapeKey() {
+        let active = phase == .recording || phase == .transcribing
+        guard active != escapeKeyRegistered else { return }
+        escapeKeyRegistered = active
+        if active {
+            escapeKey.register(keyCode: UInt32(kVK_Escape), modifiers: 0)
+        } else {
+            escapeKey.unregister()
+        }
+    }
+
     func stopRecording() {
         guard phase == .recording else { return }
         let samples = recorder.stop()
@@ -322,7 +361,8 @@ final class DictationController: ObservableObject {
 
         phase = .transcribing
         let stopped = Date()
-        Task {
+        transcription = Task {
+            defer { if !Task.isCancelled { transcription = nil } }
             do {
                 let text: String
                 if let live {
@@ -330,11 +370,13 @@ final class DictationController: ObservableObject {
                 } else {
                     text = try await transcriber.transcribe(samples, language: languageCode)
                 }
+                guard !Task.isCancelled else { return }
                 log.notice("\(duration, format: .fixed(precision: 1)) s dictation ready \(Date().timeIntervalSince(stopped), format: .fixed(precision: 2)) s after stopping")
                 overlay.hide()
                 phase = .ready
                 deliver(text, duration: duration)
             } catch {
+                guard !Task.isCancelled else { return }
                 overlay.hide()
                 fail("Transcription failed: \(error.localizedDescription)")
             }

@@ -9,9 +9,11 @@ final class HotkeyManager {
 
     private var hotKeyRef: EventHotKeyRef?
     private var handlerRef: EventHandlerRef?
-    private let hotKeyID = EventHotKeyID(signature: OSType(0x564F_434C), id: 1) // "VOCL"
+    private let hotKeyID: EventHotKeyID
 
-    init() {
+    /// Each manager needs its own `id`; it only reacts to its own shortcut and passes others on.
+    init(id: UInt32 = 1) {
+        hotKeyID = EventHotKeyID(signature: OSType(0x564F_434C), id: id) // "VOCL"
         var types = [
             EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed)),
             EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyReleased)),
@@ -20,6 +22,12 @@ final class HotkeyManager {
         InstallEventHandler(GetApplicationEventTarget(), { _, event, userData in
             guard let event, let userData else { return noErr }
             let manager = Unmanaged<HotkeyManager>.fromOpaque(userData).takeUnretainedValue()
+            var pressed = EventHotKeyID()
+            GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+                              nil, MemoryLayout<EventHotKeyID>.size, nil, &pressed)
+            guard pressed.signature == manager.hotKeyID.signature, pressed.id == manager.hotKeyID.id else {
+                return OSStatus(eventNotHandledErr)
+            }
             switch Int(GetEventKind(event)) {
             case kEventHotKeyPressed: manager.onPress?()
             case kEventHotKeyReleased: manager.onRelease?()
@@ -35,8 +43,12 @@ final class HotkeyManager {
     }
 
     func register(_ preset: HotkeyPreset) {
+        register(keyCode: preset.keyCode, modifiers: preset.modifiers)
+    }
+
+    func register(keyCode: UInt32, modifiers: UInt32) {
         unregister()
-        RegisterEventHotKey(preset.keyCode, preset.modifiers, hotKeyID, GetApplicationEventTarget(), 0, &hotKeyRef)
+        RegisterEventHotKey(keyCode, modifiers, hotKeyID, GetApplicationEventTarget(), 0, &hotKeyRef)
     }
 
     func unregister() {

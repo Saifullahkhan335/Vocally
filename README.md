@@ -6,6 +6,7 @@ Private, offline voice dictation for macOS. Hold a shortcut, speak, let go, and 
 - **Main window** with a Dictate screen, searchable History, Model manager and Settings
 - **Global hotkey** (default **⌥ Space**), hold-to-talk or press-to-toggle
 - **Double-press Fn (🌐)** to start dictating, and double-press again to stop (Settings → Shortcut). If a single Fn press also opens the emoji picker or switches language, set System Settings → Keyboard → "Press 🌐 key to" → "Do Nothing"
+- **Cancel** a dictation with **Esc** or the ✕ on the floating pill — nothing is pasted, and it also stops a transcription that is already running
 - **Auto-paste** into the focused app, restoring your previous clipboard afterwards
 - Floating "Listening…" indicator that shows your words as you speak (Settings → Feedback), start/stop sounds, launch at login
 - Choice of Whisper models from Tiny (fastest) to Large v3 Turbo (most accurate)
