@@ -60,6 +60,7 @@ Sources/Vocally/
   Core/HistoryStore.swift       Persisted transcript history
   Core/Preferences.swift        Models, hotkeys, languages, paths
   Views/                        SwiftUI views and the floating overlay
+  Views/Theme.swift             Brand colours, spacing, motion and shared UI pieces
 Resources/                      Info.plist, entitlements
 scripts/build-app.sh            Builds, bundles, signs, optionally makes a DMG
 scripts/make-icon.swift         Renders the app icon

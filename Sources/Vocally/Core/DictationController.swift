@@ -103,7 +103,8 @@ final class DictationController: ObservableObject {
     /// The most recently active app other than Vocally. Opening the menu bar panel makes Vocally active,
     /// so dictation started from there pastes into this app instead.
     private var lastOtherApp: NSRunningApplication?
-    private var recordingStarted: Date?
+    /// When the current recording started; set before `phase` turns to `.recording`.
+    private(set) var recordingStarted: Date?
     private var liveTranscription: LiveTranscription?
     private var permissionTimer: Timer?
     private var promptedForAccessibility = false

@@ -53,7 +53,7 @@ extension DictationController.Phase {
     var shortLabel: String {
         switch self {
         case .idle: "Starting"
-        case .loadingModel(let p): p > 0 && p < 1 ? "Downloading \(Int(p * 100))%" : "Loading model"
+        case .loadingModel(let p): p > 0 && p < 1 ? "Downloading" : "Loading model"
         case .ready: "Ready"
         case .recording: "Listening"
         case .transcribing: "Transcribing"
@@ -143,6 +143,24 @@ struct Card<Content: View>: View {
     }
 }
 
+/// A compact grouped surface for the menu bar panel, like a Control Center module. It's drawn from the text
+/// colour at low opacity, so it reads on the panel's translucent background in light and dark mode alike.
+/// A tint marks a state: red while recording, orange or yellow when something needs attention.
+struct Module<Content: View>: View {
+    var tint: Color?
+    var spacing: CGFloat = Theme.Spacing.sm
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Theme.Radius.md + 1, style: .continuous)
+        VStack(alignment: .leading, spacing: spacing) { content }
+            .padding(Theme.Spacing.md)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(tint.map { AnyShapeStyle($0.opacity(0.12)) } ?? AnyShapeStyle(.primary.opacity(0.05)), in: shape)
+            .overlay(shape.strokeBorder(tint.map { AnyShapeStyle($0.opacity(0.3)) } ?? AnyShapeStyle(.primary.opacity(0.08))))
+    }
+}
+
 // MARK: - Keys
 
 /// A keyboard key, such as ⌥ or Space, drawn as a key cap.
@@ -155,6 +173,8 @@ struct KeyCap: View {
     var body: some View {
         label
             .font(.system(size: 11, weight: .semibold, design: .rounded))
+            .lineLimit(1)
+            .fixedSize()
             .foregroundStyle(.primary)
             .padding(.horizontal, 6)
             .frame(minWidth: 22, minHeight: 20)

@@ -19,7 +19,10 @@ struct MainWindowView: View {
         }
     }
 
-    @State private var section: Section = .dictate
+    /// Where the selected section is remembered, so the menu bar panel can open the window on History or Models.
+    static let sectionKey = "mainWindowSection"
+
+    @AppStorage(sectionKey) private var section: Section = .dictate
 
     var body: some View {
         NavigationSplitView {
@@ -46,22 +49,33 @@ private struct SidebarStatus: View {
     var body: some View {
         HStack(spacing: 10) {
             AppGlyph(size: 26)
+                .overlay(alignment: .bottomTrailing) {
+                    Circle()
+                        .fill(controller.phase.tint)
+                        .frame(width: 9, height: 9)
+                        .overlay(Circle().stroke(Color(nsColor: .windowBackgroundColor), lineWidth: 2))
+                        .offset(x: 3, y: 3)
+                }
             VStack(alignment: .leading, spacing: 1) {
                 Text(controller.phase.shortLabel)
                     .font(.callout.weight(.medium))
-                    .monospacedDigit()
-                Text(controller.model.name)
+                Text(detail)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .monospacedDigit()
             }
+            .lineLimit(1)
             Spacer(minLength: 0)
-            Circle()
-                .fill(controller.phase.tint)
-                .frame(width: 8, height: 8)
-                .accessibilityHidden(true)
         }
         .padding(Theme.Spacing.md)
         .accessibilityElement(children: .combine)
+    }
+
+    private var detail: String {
+        if case .loadingModel(let p) = controller.phase, p > 0, p < 1 {
+            return "\(controller.model.name) · \(Int(p * 100))%"
+        }
+        return controller.model.name
     }
 }
 
@@ -226,7 +240,6 @@ private struct RecordButton: View {
                 }
                 Circle()
                     .fill(recording ? Theme.recording : Theme.brand)
-                    .opacity(busy ? 0.55 : 1)
                     .overlay(Circle().fill(.white.opacity(hovering && !busy ? 0.12 : 0)))
                     .shadow(color: (recording ? Theme.recordingTint : Theme.brandTint).opacity(busy ? 0 : 0.3), radius: 12, y: 5)
                 glyph
@@ -243,16 +256,22 @@ private struct RecordButton: View {
         .help(recording ? "Stop and transcribe (⌘R)" : "Start dictating (⌘R)")
     }
 
-    @ViewBuilder
     private var glyph: some View {
-        if busy {
-            // The dark scheme draws a light spinner that reads on the coloured circle.
-            ProgressView().controlSize(.large).environment(\.colorScheme, .dark)
-        } else {
-            Image(systemName: recording ? "stop.fill" : "mic.fill")
-                .font(.system(size: 40, weight: .semibold))
-                .foregroundStyle(.white)
-                .contentTransition(.symbolEffect(.replace))
+        Image(systemName: symbol)
+            .font(.system(size: 40, weight: .semibold))
+            .foregroundStyle(.white)
+            .contentTransition(.symbolEffect(.replace))
+            // While downloading, the ring shows progress, so the arrow stays still.
+            .symbolEffect(.variableColor.iterative, isActive: busy && symbol != "arrow.down" && !reduceMotion)
+            .accessibilityHidden(true)
+    }
+
+    private var symbol: String {
+        switch controller.phase {
+        case .recording: "stop.fill"
+        case .transcribing: "waveform"
+        case .loadingModel(let p): p > 0 && p < 1 ? "arrow.down" : "ellipsis"
+        default: "mic.fill"
         }
     }
 
@@ -305,34 +324,46 @@ private struct Step<Content: View>: View {
 /// "Hold ⌥ Space to talk, or double-press fn", with the keys drawn as key caps. Wraps onto two lines when narrow.
 struct ShortcutHint: View {
     @EnvironmentObject var controller: DictationController
-    var alignment: HorizontalAlignment = .center
+    /// Always put the Fn shortcut on its own line, for narrow places like the menu bar panel.
+    var stacked = false
 
     var body: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 5) {
-                hotkey
-                if controller.doubleTapFn { fn }
-            }
-            VStack(alignment: alignment, spacing: 6) {
-                HStack(spacing: 5) { hotkey }
-                if controller.doubleTapFn {
-                    HStack(spacing: 5) { fn }
+        Group {
+            if stacked {
+                twoLines
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 5) {
+                        hotkey(comma: controller.doubleTapFn)
+                        if controller.doubleTapFn { fn }
+                    }
+                    twoLines
                 }
             }
         }
+        .fixedSize(horizontal: false, vertical: true)
         .accessibilityElement(children: .combine)
     }
 
+    private var twoLines: some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 5) { hotkey(comma: false) }
+            if controller.doubleTapFn {
+                HStack(spacing: 5) { fn }
+            }
+        }
+    }
+
     @ViewBuilder
-    private var hotkey: some View {
-        Text(controller.mode == .holdToTalk ? "Hold" : "Press")
+    private func hotkey(comma: Bool) -> some View {
+        Text(controller.mode == .holdToTalk ? "Hold" : "Press").fixedSize()
         ShortcutKeys(label: controller.hotkey.label)
-        Text(controller.mode == .holdToTalk ? "to talk" : "to start and stop")
+        Text((controller.mode == .holdToTalk ? "to talk" : "to start and stop") + (comma ? "," : "")).fixedSize()
     }
 
     @ViewBuilder
     private var fn: some View {
-        Text("or double-press")
+        Text("or double-press").fixedSize()
         FnKey()
     }
 }
