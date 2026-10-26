@@ -10,8 +10,10 @@ let package = Package(
     targets: [
         .executableTarget(
             name: "Vocally",
-            dependencies: [.product(name: "WhisperKit", package: "WhisperKit")],
+            dependencies: ["ExceptionCatcher", .product(name: "WhisperKit", package: "WhisperKit")],
             path: "Sources/Vocally"
         ),
+        // Objective-C, so Swift code can catch the Objective-C exceptions some Apple APIs raise.
+        .target(name: "ExceptionCatcher", path: "Sources/ExceptionCatcher"),
     ]
 )
