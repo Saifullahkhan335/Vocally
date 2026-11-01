@@ -14,6 +14,7 @@ install: app
 	@open /Applications/Vocally.app
 
 run: app
+	@pkill -x Vocally || true
 	@open dist/Vocally.app
 
 clean:

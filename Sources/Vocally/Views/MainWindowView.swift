@@ -233,10 +233,7 @@ private struct RecordButton: View {
         } label: {
             ZStack {
                 if recording {
-                    Circle()
-                        .fill(Theme.recordingTint.opacity(0.18))
-                        .scaleEffect(reduceMotion ? 1.18 : 1.08 + CGFloat(min(controller.level, 1)) * 0.3)
-                        .animation(.easeOut(duration: 0.1), value: controller.level)
+                    VoiceHalo(live: controller.live)
                 }
                 Circle()
                     .fill(recording ? Theme.recording : Theme.brand)
@@ -289,6 +286,20 @@ private struct RecordButton: View {
             .padding(-10)
             .accessibilityHidden(true)
         }
+    }
+}
+
+/// The halo behind the record button, growing with your voice. It follows the input level on its own, so the rest of
+/// the window isn't redrawn ten times a second.
+private struct VoiceHalo: View {
+    @ObservedObject var live: LiveFeedback
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Circle()
+            .fill(Theme.recordingTint.opacity(0.18))
+            .scaleEffect(reduceMotion ? 1.18 : 1.08 + CGFloat(min(live.level, 1)) * 0.3)
+            .animation(.easeOut(duration: 0.1), value: live.level)
     }
 }
 

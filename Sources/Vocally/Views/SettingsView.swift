@@ -3,7 +3,9 @@ import SwiftUI
 
 struct SettingsView: View {
     @EnvironmentObject var controller: DictationController
-    @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
+    /// Read when the view appears. Not as the initial value: that's worked out every time the view is recreated, and
+    /// asking the system each time made Vocally call it several times a second while recording.
+    @State private var launchAtLogin = false
 
     var body: some View {
         Form {
@@ -47,26 +49,34 @@ struct SettingsView: View {
                 footnote("When pasting is off, or Vocally doesn't have Accessibility access, your words are copied to the clipboard instead.")
             }
 
-            Section("Feedback") {
+            Section {
                 Toggle("Play start/stop sounds", isOn: $controller.playSounds)
+                Toggle("Pause music and videos while I speak", isOn: $controller.pauseMedia)
                 Toggle("Show floating indicator while recording", isOn: $controller.showOverlay)
-                Toggle("Show my words in the indicator as I speak", isOn: $controller.livePreview)
+                Toggle("Live preview of my words as I speak", isOn: $controller.livePreview)
                     .disabled(!controller.showOverlay)
+            } header: {
+                Text("Feedback")
+            } footer: {
+                footnote("Live preview shows what you're saying above the indicator while you talk. Turn it off to keep the screen clear; your words are still typed out when you stop.")
             }
 
             Section("General") {
-                Toggle("Launch Vocally at login", isOn: $launchAtLogin)
-                    .onChange(of: launchAtLogin) { _, enabled in
-                        do {
-                            if enabled { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
-                        } catch {
-                            launchAtLogin = SMAppService.mainApp.status == .enabled
-                        }
-                    }
+                Toggle("Launch Vocally at login", isOn: Binding(get: { launchAtLogin }, set: setLaunchAtLogin))
                 PermissionsList(compact: false)
             }
         }
         .formStyle(.grouped)
+        .onAppear { launchAtLogin = SMAppService.mainApp.status == .enabled }
+    }
+
+    private func setLaunchAtLogin(_ enabled: Bool) {
+        do {
+            if enabled { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+            launchAtLogin = enabled
+        } catch {
+            launchAtLogin = SMAppService.mainApp.status == .enabled
+        }
     }
 
     private func footnote(_ text: LocalizedStringKey) -> some View {

@@ -199,15 +199,10 @@ private struct RecordingModule: View {
                 ElapsedTime(since: controller.recordingStarted)
                     .font(.system(.body, design: .rounded).weight(.semibold))
                 Spacer(minLength: Theme.Spacing.sm)
-                LiveWaveform(level: controller.level)
+                LiveWaveform(live: controller.live)
             }
 
-            Text(controller.liveText.isEmpty ? "Listening… speak naturally." : controller.liveText)
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .lineLimit(2)
-                .truncationMode(.head)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            HeardWords(live: controller.live)
 
             Button(action: stop) {
                 Label("Stop & Paste", systemImage: "stop.fill")
@@ -233,9 +228,23 @@ private struct ElapsedTime: View {
     }
 }
 
-/// The last couple of seconds of input level as bars, newest on the right.
+/// The words heard so far, or a prompt to start talking.
+private struct HeardWords: View {
+    @ObservedObject var live: LiveFeedback
+
+    var body: some View {
+        Text(live.text.isEmpty ? "Listening… speak naturally." : live.text)
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .lineLimit(2)
+            .truncationMode(.head)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// The last few seconds of input level as bars, newest on the right.
 private struct LiveWaveform: View {
-    let level: Float
+    @ObservedObject var live: LiveFeedback
     @State private var samples = Array(repeating: Float(0), count: 30)
 
     var body: some View {
@@ -247,7 +256,7 @@ private struct LiveWaveform: View {
             }
         }
         .frame(height: 22)
-        .onChange(of: level) { _, new in
+        .onChange(of: live.level) { _, new in
             samples.removeFirst()
             samples.append(new)
         }

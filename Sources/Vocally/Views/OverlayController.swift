@@ -32,12 +32,20 @@ final class OverlayController {
 
     init(controller: DictationController) {
         self.controller = controller
-        controller.$level
-            .sink { [weak self] level in MainActor.assumeIsolated { self?.model.add(level) } }
+        controller.live.$level
+            .sink { [weak self] level in MainActor.assumeIsolated { self?.model.levels.add(level) } }
+            .store(in: &subscriptions)
+        controller.live.$text
+            .sink { [weak self] text in MainActor.assumeIsolated { self?.model.words = text } }
             .store(in: &subscriptions)
         controller.$phase
             .sink { [weak self] phase in MainActor.assumeIsolated { self?.model.follow(phase) } }
             .store(in: &subscriptions)
+    }
+
+    /// Builds the panel ahead of time, so the first dictation's pill doesn't wait for it.
+    func prepare() {
+        if panel == nil { panel = makePanel() }
     }
 
     func show() {
@@ -131,13 +139,19 @@ final class OverlayController {
             backing: .buffered,
             defer: false
         )
-        panel.level = .statusBar
+        panel.isFloatingPanel = true
+        // Full-screen apps cover windows at lower levels, the status bar's included.
+        panel.level = .screenSaver
+        // Stays up when Vocally goes to the background, e.g. right after dictation is started from the menu bar.
+        panel.hidesOnDeactivate = false
         panel.isOpaque = false
         panel.backgroundColor = .clear
         // The pill and the card change size inside the panel, so they draw their own shadows to match.
         panel.hasShadow = false
         panel.ignoresMouseEvents = true
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        // On every Space, other apps' full-screen ones included. Those also need Vocally to be a menu bar app
+        // (LSUIElement in Info.plist): macOS doesn't put an app with a Dock icon above another app's full screen.
+        panel.collectionBehavior = [.canJoinAllSpaces, .canJoinAllApplications, .fullScreenAuxiliary, .stationary]
         let host = ClickThroughHostingView(rootView: OverlayView()
             .environmentObject(controller)
             .environmentObject(model)
@@ -174,26 +188,18 @@ private final class OverlayModel: ObservableObject {
     /// Set while the transcript is being made. It stays set as the pill fades out afterwards, so the pill doesn't
     /// switch back to listening on its way out.
     @Published private(set) var transcribing = false
-    /// The input levels for the waveform, oldest first.
-    @Published private(set) var levels: [LevelSample] = []
+    /// The words heard so far.
+    @Published var words = ""
     @Published private(set) var startedAt = Date()
-    private var nextID = 0
+    let levels = LevelHistory()
     /// Where the pill and the card are in the panel's content view, which the mouse handling reads.
     var pillFrame: CGRect = .zero
     var cardFrame: CGRect = .zero
 
-    init() { levels = silence() }
-
     func startRecording() {
         startedAt = Date()
         transcribing = false
-        levels = silence()
-    }
-
-    func add(_ level: Float) {
-        levels.removeFirst()
-        levels.append(LevelSample(id: nextID, level: level))
-        nextID += 1
+        levels.reset()
     }
 
     func follow(_ phase: DictationController.Phase) {
@@ -203,11 +209,34 @@ private final class OverlayModel: ObservableObject {
         default: break
         }
     }
+}
 
-    private func silence() -> [LevelSample] {
+/// The input levels for the waveform, oldest first. A new one comes in ten times a second, so they're kept apart from
+/// `OverlayModel`: each one only redraws the waveform.
+@MainActor
+private final class LevelHistory: ObservableObject {
+    @Published private(set) var samples: [LevelSample] = []
+    /// How long the newest level took to come in, so the waveform slides along at the pace they arrive.
+    private(set) var interval: TimeInterval = 0.1
+    private var lastAdded: TimeInterval?
+    private var nextID = 0
+
+    init() { reset() }
+
+    func reset() {
         let first = nextID
         nextID += Waveform.count
-        return (first..<nextID).map { LevelSample(id: $0, level: 0) }
+        samples = (first..<nextID).map { LevelSample(id: $0, level: 0) }
+        lastAdded = nil
+    }
+
+    func add(_ level: Float) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if let lastAdded { interval = min(max(now - lastAdded, 0.05), 0.25) }
+        lastAdded = now
+        samples.removeFirst()
+        samples.append(LevelSample(id: nextID, level: level))
+        nextID += 1
     }
 }
 
@@ -261,7 +290,7 @@ private struct OverlayView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// The words heard so far, unless there's a message to show instead.
-    private var words: String { model.message == nil ? controller.liveText : "" }
+    private var words: String { model.message == nil && controller.livePreview ? model.words : "" }
 
     var body: some View {
         VStack(spacing: Theme.Spacing.sm) {
@@ -310,7 +339,7 @@ private struct OverlayView: View {
     private var listeningControls: some View {
         HStack(spacing: 6) {
             FinishButton { controller.stopRecording() }
-            Waveform(samples: model.levels)
+            Waveform(history: model.levels)
             Text(model.startedAt, style: .timer)
                 .font(.system(size: 12, weight: .medium).monospacedDigit())
                 // Not `.secondary`, which is too faint to read on the frosted surface.
@@ -464,23 +493,23 @@ private final class ClickThroughHostingView<Content: View>: NSHostingView<Conten
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
-/// The input level over the last second and a half, newest on the right, so it's clear the microphone hears you.
+/// The input level over the last couple of seconds, newest on the right, so it's clear the microphone hears you.
 private struct Waveform: View {
     static let count = 18
-    let samples: [LevelSample]
+    @ObservedObject var history: LevelHistory
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Theme.brand
             .mask {
                 HStack(spacing: 2) {
-                    ForEach(samples) { sample in
+                    ForEach(history.samples) { sample in
                         Capsule().frame(width: 2, height: Self.height(for: sample.level))
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .trailing)
                 // Slide along by one bar in the time until the next level comes in.
-                .animation(reduceMotion ? nil : .linear(duration: 0.085), value: samples.last?.id)
+                .animation(reduceMotion ? nil : .linear(duration: history.interval), value: history.samples.last?.id)
             }
             // Older levels fade out to the left.
             .mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.35)],

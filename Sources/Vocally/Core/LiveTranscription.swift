@@ -119,7 +119,7 @@ final class LiveTranscription {
         guard Self.soundFrames(in: pending[recent...]) > 0 else { return }
         previewedUpTo = end
         let prompt = context
-        let pass = Task { try await transcriber.transcribe(pending, language: language, prompt: prompt) }
+        let pass = Task { try await transcriber.transcribe(pending, language: language, prompt: prompt, quick: true) }
         previewPass = pass
         defer { previewPass = nil }
         guard let text = try? await pass.value, !stopping else { return }

@@ -94,6 +94,7 @@ enum PrefKey {
     static let autoPaste = "autoPaste"
     static let restoreClipboard = "restoreClipboard"
     static let playSounds = "playSounds"
+    static let pauseMedia = "pauseMedia"
     static let showOverlay = "showOverlay"
     static let livePreview = "livePreview"
 }

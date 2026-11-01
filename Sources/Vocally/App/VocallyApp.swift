@@ -43,10 +43,26 @@ struct VocallyApp: App {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    /// Only one copy may run: two copies both answer the hotkey, both paste, and both press play/pause, so the
+    /// second press un-pauses the music the first one paused. The newest copy wins (e.g. a fresh build started
+    /// while the installed app is running), so the others are asked to quit, and made to if they don't.
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        let me = ProcessInfo.processInfo.processIdentifier
+        let others = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
+            .filter { $0.processIdentifier != me }
+        guard !others.isEmpty else { return }
+        others.forEach { $0.terminate() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+            others.filter { !$0.isTerminated }.forEach { $0.forceTerminate() }
+        }
+    }
+
     /// Keep running in the menu bar after the main window is closed.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
+    /// Opening Vocally again, e.g. from Finder or Spotlight, shows the main window. There's no Dock icon to click.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        sender.activate(ignoringOtherApps: true)
         if !flag {
             for window in sender.windows where window.identifier?.rawValue == "main" {
                 window.makeKeyAndOrderFront(nil)

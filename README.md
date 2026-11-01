@@ -7,8 +7,8 @@ Private, offline voice dictation for macOS. Hold a shortcut, speak, let go, and 
 - **Global hotkey** (default **⌥ Space**), hold-to-talk or press-to-toggle
 - **Double-press Fn (🌐)** to start dictating, and double-press again to stop (Settings → Shortcut). If a single Fn press also opens the emoji picker or switches language, set System Settings → Keyboard → "Press 🌐 key to" → "Do Nothing"
 - **Cancel** a dictation with **Esc** or the ✕ on the floating pill — nothing is pasted, and it also stops a transcription that is already running
-- **Auto-paste** into the focused app, restoring your previous clipboard afterwards
-- Floating "Listening…" indicator that shows your words as you speak (Settings → Feedback), start/stop sounds, launch at login
+- **Auto-paste** back into the app and window you started in, even if you click somewhere else (say, on another screen) while speaking, restoring your previous clipboard afterwards
+- Floating "Listening…" indicator that shows your words as you speak (Settings → Feedback), on whichever screen your pointer is on, start/stop sounds, launch at login
 - Choice of Whisper models from Tiny (fastest) to Large v3 Turbo (most accurate)
 
 ## Requirements
@@ -31,6 +31,16 @@ Other targets:
 | `make dmg`     | Build `dist/Vocally.dmg` (drag-to-Applications)|
 | `make run`     | Build and launch from `dist/` without installing |
 | `make clean`   | Remove build output                           |
+
+## Install on another Mac
+
+Run `make dmg` and copy `dist/Vocally.dmg` to the other Mac (Apple Silicon, macOS 14 or later). Each Mac downloads its own speech model.
+
+1. Open the DMG and drag **Vocally** onto **Applications**.
+2. Open Vocally from Applications. macOS says *"Vocally.app" Not Opened* because the app isn't notarized by Apple (that needs a paid Apple Developer ID). Click **Done**.
+3. Open System Settings → Privacy & Security, scroll down to *"Vocally.app" was blocked to protect your Mac*, click **Open Anyway** and enter your password, then click **Open Anyway** again.
+
+From then on Vocally opens normally. Instead of steps 2–3 you can run `xattr -dr com.apple.quarantine /Applications/Vocally.app` in Terminal. Each new build you copy over needs this once more.
 
 ## First launch
 

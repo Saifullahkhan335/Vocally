@@ -5,6 +5,15 @@ import SwiftUI
 
 private let log = Logger(subsystem: "com.saifullahkhan.vocally", category: "dictation")
 
+/// What's heard while recording: the input level and the words so far. They change many times a second, so they're
+/// kept out of `DictationController`, where every change updates all of Vocally's windows and menus.
+@MainActor
+final class LiveFeedback: ObservableObject {
+    @Published fileprivate(set) var level: Float = 0
+    /// The words heard so far while recording, for the floating pill.
+    @Published fileprivate(set) var text = ""
+}
+
 /// Central app state: wires the hotkey, recorder, transcriber, history and text insertion together.
 @MainActor
 final class DictationController: ObservableObject {
@@ -32,13 +41,14 @@ final class DictationController: ObservableObject {
     }
 
     @Published private(set) var phase: Phase = .idle {
-        didSet { updateEscapeKey() }
+        didSet {
+            updateEscapeKey()
+            // However the recording ends (stopped, cancelled, failed), what was playing before it starts again.
+            if oldValue == .recording, phase != .recording { media.resume() }
+        }
     }
-    @Published private(set) var level: Float = 0
     @Published private(set) var lastText: String = ""
     @Published private(set) var lastNotice: String?
-    /// The words heard so far while recording, for the floating pill.
-    @Published private(set) var liveText = ""
     @Published private(set) var micGranted = AudioRecorder.permissionGranted
     @Published private(set) var accessibilityGranted = TextInserter.hasAccessibility
     @Published private(set) var downloadedModels: Set<String> = []
@@ -78,6 +88,9 @@ final class DictationController: ObservableObject {
     @Published var playSounds = defaults.object(forKey: PrefKey.playSounds) as? Bool ?? true {
         didSet { Self.defaults.set(playSounds, forKey: PrefKey.playSounds) }
     }
+    @Published var pauseMedia = defaults.object(forKey: PrefKey.pauseMedia) as? Bool ?? true {
+        didSet { Self.defaults.set(pauseMedia, forKey: PrefKey.pauseMedia) }
+    }
     @Published var showOverlay = defaults.object(forKey: PrefKey.showOverlay) as? Bool ?? true {
         didSet { Self.defaults.set(showOverlay, forKey: PrefKey.showOverlay) }
     }
@@ -86,8 +99,11 @@ final class DictationController: ObservableObject {
     }
 
     let history = HistoryStore()
+    let live = LiveFeedback()
 
     private let recorder = AudioRecorder()
+    private let sounds = SoundPlayer()
+    private let media = MediaPauser()
     private let transcriber = Transcriber()
     private let hotkeys = HotkeyManager()
     /// Esc cancels dictation. It's only taken over while recording or transcribing, so it works as usual otherwise.
@@ -98,13 +114,15 @@ final class DictationController: ObservableObject {
     private let fnMonitor = DoubleTapMonitor()
     private lazy var overlay = OverlayController(controller: self)
     private var origin: Origin = .hotkey
-    /// The app that was frontmost when dictation started; the transcript is pasted back into it.
-    private var targetApp: NSRunningApplication?
+    /// The app and window that were in front when dictation started; the transcript is pasted back there.
+    private var target: PasteTarget?
     /// The most recently active app other than Vocally. Opening the menu bar panel makes Vocally active,
     /// so dictation started from there pastes into this app instead.
     private var lastOtherApp: NSRunningApplication?
     /// When the current recording started; set before `phase` turns to `.recording`.
     private(set) var recordingStarted: Date?
+    /// Counts recordings, so a microphone that comes on after its recording was stopped is told apart.
+    private var recordingNumber = 0
     private var liveTranscription: LiveTranscription?
     private var permissionTimer: Timer?
     private var promptedForAccessibility = false
@@ -137,7 +155,7 @@ final class DictationController: ObservableObject {
     }
 
     init() {
-        recorder.onLevel = { [weak self] value in self?.level = value }
+        recorder.onLevel = { [weak self] value in self?.live.level = value }
         hotkeys.onPress = { [weak self] in Task { @MainActor in self?.hotkeyPressed() } }
         hotkeys.onRelease = { [weak self] in Task { @MainActor in self?.hotkeyReleased() } }
         hotkeys.register(hotkey)
@@ -184,6 +202,7 @@ final class DictationController: ObservableObject {
             refreshDownloadedModels()
             modelLoaded = true
             phase = .ready
+            if showOverlay { overlay.prepare() }
         } catch {
             guard id == modelID else { return }
             refreshDownloadedModels()
@@ -204,7 +223,9 @@ final class DictationController: ObservableObject {
     // MARK: - Permissions
 
     func refreshPermissions() {
-        micGranted = AudioRecorder.permissionGranted
+        // Only set on a change: each change to the controller updates every window and menu that shows it.
+        let mic = AudioRecorder.permissionGranted
+        if mic != micGranted { micGranted = mic }
         let trusted = TextInserter.hasAccessibility
         // Watching the keyboard works as soon as access is granted, even before the restart below.
         if trusted, doubleTapFn { fnMonitor.start() }
@@ -214,7 +235,7 @@ final class DictationController: ObservableObject {
             if phase != .recording, !phase.isBusy { relaunch() }
             return
         }
-        accessibilityGranted = trusted
+        if trusted != accessibilityGranted { accessibilityGranted = trusted }
     }
 
     func requestMicrophone() {
@@ -291,39 +312,51 @@ final class DictationController: ObservableObject {
             fail("Microphone access is needed. Enable it in System Settings.")
             return
         }
-        do {
-            try recorder.start()
-        } catch {
-            fail("Couldn't start recording: \(error.localizedDescription)")
-            return
-        }
         self.origin = origin
         let frontmost = Self.otherApp(NSWorkspace.shared.frontmostApplication)
         switch origin {
-        case .hotkey: targetApp = frontmost
-        case .menuBar: targetApp = frontmost ?? lastOtherApp
-        case .window: targetApp = nil
+        case .hotkey: target = frontmost.map { PasteTarget(app: $0) }
+        case .menuBar: target = (frontmost ?? lastOtherApp).map { PasteTarget(app: $0) }
+        case .window: target = nil
         }
-        recordingStarted = Date()
+        let started = Date()
+        recordingStarted = started
         lastNotice = nil
-        liveText = ""
+        live.text = ""
+        if pauseMedia { media.pause() }
         phase = .recording
-        // The preview keeps the model busy while recording, so only run it when the pill is there to show it.
-        let preview: ((String) -> Void)? = showOverlay && livePreview ? { [weak self] text in
-            withAnimation(.smooth(duration: 0.2)) { self?.liveText = text }
-        } : nil
-        liveTranscription = LiveTranscription(recorder: recorder, transcriber: transcriber, language: languageCode, onPreview: preview)
-        if playSounds { NSSound(named: "Tink")?.play() }
+        // The pill goes up at once. The microphone takes a moment longer to come on, and the start sound says when
+        // it's listening.
         if showOverlay { overlay.show() }
+        recordingNumber += 1
+        let number = recordingNumber
+        Task {
+            do {
+                try await recorder.start()
+            } catch {
+                guard number == recordingNumber, phase == .recording else { return }
+                fail("Couldn't start recording: \(error.localizedDescription)")
+                return
+            }
+            // Stopped or cancelled while the microphone was coming on; the recorder stops it again right away.
+            guard number == recordingNumber, phase == .recording else { return }
+            log.notice("Listening \(Date().timeIntervalSince(started), format: .fixed(precision: 2)) s after the start")
+            if playSounds { sounds.play(.start) }
+            // The preview keeps the model busy while recording, so only run it when the pill is there to show it.
+            let preview: ((String) -> Void)? = showOverlay && livePreview ? { [weak self] text in
+                withAnimation(.smooth(duration: 0.2)) { self?.live.text = text }
+            } : nil
+            liveTranscription = LiveTranscription(recorder: recorder, transcriber: transcriber, language: languageCode, onPreview: preview)
+        }
     }
 
     /// Throws away the current recording, or the transcription in progress, without pasting anything.
     func cancel() {
         switch phase {
         case .recording:
-            _ = recorder.stop()
             liveTranscription?.cancel()
             liveTranscription = nil
+            Task { _ = await recorder.stop() }
         case .transcribing:
             transcription?.cancel()
             transcription = nil
@@ -333,7 +366,7 @@ final class DictationController: ObservableObject {
         log.notice("Dictation cancelled")
         overlay.hide()
         phase = .ready
-        if playSounds { NSSound(named: "Funk")?.play() }
+        if playSounds { sounds.play(.cancel) }
     }
 
     private func updateEscapeKey() {
@@ -349,15 +382,15 @@ final class DictationController: ObservableObject {
 
     func stopRecording() {
         guard phase == .recording else { return }
-        let samples = recorder.stop()
         let duration = Date().timeIntervalSince(recordingStarted ?? Date())
         let live = liveTranscription
         liveTranscription = nil
-        if playSounds { NSSound(named: "Pop")?.play() }
+        if playSounds { sounds.play(.stop) }
 
         // Ignore accidental taps shorter than ~0.3 s.
-        guard samples.count > 16_000 * 3 / 10 else {
+        guard recorder.sampleCount > 16_000 * 3 / 10 else {
             live?.cancel()
+            Task { _ = await recorder.stop() }
             overlay.hide()
             phase = .ready
             return
@@ -367,6 +400,11 @@ final class DictationController: ObservableObject {
         let stopped = Date()
         transcription = Task {
             defer { if !Task.isCancelled { transcription = nil } }
+            let samples = await recorder.stop()
+            if Task.isCancelled {
+                live?.cancel()
+                return
+            }
             do {
                 let text: String
                 if let live {
@@ -400,11 +438,17 @@ final class DictationController: ObservableObject {
         history.add(Transcript(id: UUID(), text: text, date: Date(), duration: duration, modelID: modelID))
 
         // Never paste into Vocally itself; when it was frontmost there's no target text field.
-        if origin != .window, autoPaste, let target = targetApp, !target.isTerminated {
-            let needsActivation = NSWorkspace.shared.frontmostApplication != target
-            if needsActivation { target.activate() }
-            let pasted = TextInserter.insert(text, restoreClipboard: restoreClipboard, after: needsActivation ? 0.3 : 0.08)
-            log.notice("Paste into \(target.bundleIdentifier ?? "unknown app", privacy: .public): \(pasted ? "sent ⌘V" : "blocked, no Accessibility access", privacy: .public)")
+        if origin != .window, autoPaste, let target, !target.app.isTerminated {
+            // While speaking the user may have clicked into another app or window, e.g. on another screen.
+            let switchedBack = target.bringBack()
+            let bundleID = target.app.bundleIdentifier ?? "unknown app"
+            let name = target.app.localizedName ?? "the app"
+            let pasted = TextInserter.insert(text, into: target.app, restoreClipboard: restoreClipboard,
+                                             after: switchedBack ? 0.3 : 0.08) { [weak self] in
+                log.notice("Paste into \(bundleID, privacy: .public) skipped: it didn't come back to the front")
+                self?.notify("Copied to clipboard — press ⌘V. Couldn't switch back to \(name).", flash: true)
+            }
+            log.notice("Paste into \(bundleID, privacy: .public)\(switchedBack ? " after switching back" : "", privacy: .public): \(pasted ? "sending ⌘V" : "blocked, no Accessibility access", privacy: .public)")
             if !pasted {
                 accessibilityGranted = false
                 notify("Copied to clipboard — press ⌘V. Turn on Vocally in Accessibility settings to paste automatically.", flash: true)
