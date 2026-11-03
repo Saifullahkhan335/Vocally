@@ -26,9 +26,10 @@
 	<string>public.app-category.productivity</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
-	<!-- A menu bar app, without a Dock icon: macOS only lets such an app's floating pill appear over other apps' full-screen windows. -->
 	<key>LSUIElement</key>
 	<true/>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>Vocally listens for a moment to whether music or a video is actually playing, so it can pause it while you dictate. Nothing is recorded or kept.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSMicrophoneUsageDescription</key>

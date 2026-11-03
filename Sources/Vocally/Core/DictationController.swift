@@ -323,7 +323,6 @@ final class DictationController: ObservableObject {
         recordingStarted = started
         lastNotice = nil
         live.text = ""
-        if pauseMedia { media.pause() }
         phase = .recording
         // The pill goes up at once. The microphone takes a moment longer to come on, and the start sound says when
         // it's listening.
@@ -331,6 +330,10 @@ final class DictationController: ObservableObject {
         recordingNumber += 1
         let number = recordingNumber
         Task {
+            // Pause what's playing before the microphone comes on. Checking that it's really playing can take a
+            // moment, and doing it first keeps that check's temporary audio device out of the recorder's way.
+            if pauseMedia { await media.pause() }
+            guard number == recordingNumber, phase == .recording else { return }
             do {
                 try await recorder.start()
             } catch {
