@@ -1,57 +1,81 @@
 import AppKit
 import CoreAudio
+import notify
 import os
 
 private let log = Logger(subsystem: "com.saifullahkhan.vocally", category: "media")
 
 /// Pauses music and videos playing in other apps while dictating, and resumes them afterwards.
 ///
-/// It presses the keyboard's play/pause media key, which every player (Music, Spotify, browsers) responds to. That
-/// key toggles: pressed while nothing is playing, it *starts* playback, which is the worst thing to happen just as
-/// someone starts speaking. So it's only pressed when another app is audibly playing right now, and only pressed
-/// again to resume what was paused here.
+/// It goes through macOS's Now Playing service, which passes play and pause on to the app that played media last
+/// (the one Control Center shows). It sends that app "pause" instead of pressing the play/pause media key: the key
+/// toggles, so whenever Vocally wrongly thought something was playing (a Discord call's faint hiss passed for music)
+/// the key *started* the paused video just as the user began to speak. A pause can't start anything.
 ///
-/// "Audibly" matters. Browsers and Spotify keep their audio stream running for a while after you pause them, so
-/// Core Audio still lists them as playing. Vocally therefore listens to those apps' output for a moment through a
-/// process tap (macOS 14.2+; the "System Audio Recording" permission) and only counts them as playing if the
-/// output isn't silent. Without that permission the tap hears silence, so Vocally doesn't pause anything.
+/// Apps other than Apple's may send these commands but can't ask whether anything is playing, so whether to play
+/// again afterwards is learned from the pause itself: macOS announces whenever the Now Playing app starts or stops
+/// playing, and right after a pause that can only mean it stopped. Without that announcement nothing was playing,
+/// and nothing is sent when the dictation ends.
 @MainActor
 final class MediaPauser {
-    private var paused = false
-    /// Bumped by every pause and resume, so a check still running when the dictation ends doesn't press the key.
-    private var generation = 0
+    private enum State {
+        case idle
+        /// Pause was sent, and whether it paused anything isn't known yet. `resume` is set when the dictation ended
+        /// in the meantime.
+        case checking(resume: Bool)
+        /// Something was paused; it plays again when the dictation ends.
+        case paused
+    }
 
-    /// Pauses whatever is playing. Takes up to a few tenths of a second when an app has its audio stream open, to
-    /// check that it's really playing; returns at once otherwise.
-    func pause() async {
-        guard !paused else { return }
-        generation += 1
-        let attempt = generation
-        let candidates = Self.processesRunningOutput()
-        guard !candidates.isEmpty else { return }
-        let names = candidates.map(\.name).joined(separator: ", ")
-        let peak = await Task.detached { AudibilityCheck.peak(of: candidates.map(\.object)) }.value
-        guard attempt == generation, !paused else { return } // The dictation already ended.
-        guard let peak, peak > AudibilityCheck.silence else {
-            log.notice("Not pausing media: \(names, privacy: .public) has audio open but is silent (peak \(peak ?? -1))")
+    private var state = State.idle
+
+    /// Pauses whatever is playing. Returns at once; whether anything was paused is known a moment later.
+    func pause() {
+        switch state {
+        case .idle:
+            break
+        case .checking:
+            // The last dictation ended before its pause was answered and a new one started: the answer is this one's.
+            state = .checking(resume: false)
+            return
+        case .paused:
             return
         }
-        log.notice("Pausing media for dictation: \(names, privacy: .public) is playing (peak \(peak))")
-        Self.pressPlayPause()
-        paused = true
+        // When no other app has sound running, nothing is playing, so nothing is sent.
+        let apps = Self.appsWithSoundRunning()
+        guard !apps.isEmpty, NowPlaying.isAvailable else { return }
+        state = .checking(resume: false)
+        Task {
+            let paused = await NowPlaying.pause()
+            guard case .checking(let resume) = state else { return }
+            let names = apps.joined(separator: ", ")
+            if paused {
+                log.notice("Paused media for dictation (sound running in \(names, privacy: .public))")
+            } else {
+                log.notice("Nothing was playing, so nothing will be resumed (sound running in \(names, privacy: .public))")
+            }
+            state = paused ? .paused : .idle
+            if resume { self.resume() }
+        }
     }
 
+    /// Plays again what `pause` paused, if anything.
     func resume() {
-        generation += 1
-        guard paused else { return }
-        paused = false
-        log.notice("Resuming media after dictation")
-        Self.pressPlayPause()
+        switch state {
+        case .idle:
+            return
+        case .checking:
+            state = .checking(resume: true) // Done once the pause is answered.
+        case .paused:
+            state = .idle
+            log.notice("Resuming media after dictation")
+            NowPlaying.send(.play)
+        }
     }
 
-    /// Processes other than Vocally that have an output stream running right now. That includes ones that are
-    /// paused but haven't closed their stream yet.
-    private static func processesRunningOutput() -> [(object: AudioObjectID, name: String)] {
+    /// Apps other than Vocally with sound output running. That includes apps that are paused but haven't closed
+    /// their audio yet, and calls, so it only says what *might* be playing.
+    private static func appsWithSoundRunning() -> [String] {
         // Core Audio only reports which process is playing on macOS 14.4 and later.
         guard #available(macOS 14.4, *) else { return [] }
         let me = ProcessInfo.processInfo.processIdentifier
@@ -61,122 +85,85 @@ final class MediaPauser {
             let app = NSRunningApplication(processIdentifier: pid)
             // Our own start/stop sounds don't count, nor do those of another copy of Vocally.
             guard pid != me, app?.bundleIdentifier != Bundle.main.bundleIdentifier else { return nil }
-            return (process, app?.localizedName ?? "pid \(pid)")
-        }
-    }
-
-    /// Sends a press and release of the play/pause media key. Like pasting, this needs Accessibility access.
-    private static func pressPlayPause() {
-        let playKey = 16 // NX_KEYTYPE_PLAY
-        for (flags, state) in [(0xA00, 0xA), (0xB00, 0xB)] {
-            let event = NSEvent.otherEvent(
-                with: .systemDefined, location: .zero, modifierFlags: NSEvent.ModifierFlags(rawValue: UInt(flags)),
-                timestamp: 0, windowNumber: 0, context: nil, subtype: 8,
-                data1: (playKey << 16) | (state << 8), data2: -1
-            )
-            event?.cgEvent?.post(tap: .cghidEventTap)
+            return app?.localizedName ?? "pid \(pid)"
         }
     }
 }
 
-/// Listens to some processes' audio output for a moment and reports how loud it was.
-enum AudibilityCheck {
-    /// Peaks at or below this (about −70 dBFS) count as silence. Paused players send exact zeros.
-    static let silence: Float = 0.0003
-    /// How long to listen once audio arrives, and how long to wait for it at most.
-    static let listen: TimeInterval = 0.2
-    static let timeout: TimeInterval = 0.6
+/// macOS's Now Playing service (the private MediaRemote framework), which passes play and pause on to the app that
+/// played media last.
+enum NowPlaying {
+    enum Command: UInt32 {
+        case play = 0
+        case pause = 1
+    }
 
-    /// The loudest sample the processes produced over a short window, or nil if they couldn't be listened to.
-    /// Blocks for up to `timeout`, so call it off the main thread.
-    nonisolated static func peak(of processes: [AudioObjectID]) -> Float? {
-        guard #available(macOS 14.2, *) else { return nil }
-        let description = CATapDescription(stereoMixdownOfProcesses: processes)
-        description.name = "Vocally media check"
-        description.isPrivate = true
-        description.muteBehavior = .unmuted
+    private typealias SendCommand = @convention(c) (UInt32, CFDictionary?) -> Bool
 
-        var tap = AudioObjectID(kAudioObjectUnknown)
-        guard check(AudioHardwareCreateProcessTap(description, &tap), "create the tap") else { return nil }
-        defer { AudioHardwareDestroyProcessTap(tap) }
-
-        let format = CoreAudioProperty.get(tap, kAudioTapPropertyFormat, default: AudioStreamBasicDescription())
-        guard format.mFormatID == kAudioFormatLinearPCM, format.mFormatFlags & kAudioFormatFlagIsFloat != 0,
-              format.mBitsPerChannel == 32 else {
-            log.error("Media check: unexpected tap format \(format.mFormatID) / \(format.mFormatFlags)")
+    private static let sendCommand: SendCommand? = {
+        guard let framework = dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote", RTLD_LAZY),
+              let function = dlsym(framework, "MRMediaRemoteSendCommand") else {
+            log.error("MediaRemote isn't available, so media isn't paused while dictating")
             return nil
         }
+        return unsafeBitCast(function, to: SendCommand.self)
+    }()
 
-        let settings: [String: Any] = [
-            kAudioAggregateDeviceNameKey: "Vocally media check",
-            kAudioAggregateDeviceUIDKey: "com.saifullahkhan.vocally.media-check.\(UUID().uuidString)",
-            kAudioAggregateDeviceIsPrivateKey: true,
-            kAudioAggregateDeviceTapAutoStartKey: true,
-            kAudioAggregateDeviceTapListKey: [[kAudioSubTapUIDKey: description.uuid.uuidString]],
-        ]
-        var device = AudioObjectID(kAudioObjectUnknown)
-        guard check(AudioHardwareCreateAggregateDevice(settings as CFDictionary, &device), "create the device") else { return nil }
-        defer { AudioHardwareDestroyAggregateDevice(device) }
+    static var isAvailable: Bool { sendCommand != nil }
 
-        let meter = Meter()
-        var proc: AudioDeviceIOProcID?
-        let queue = DispatchQueue(label: "com.saifullahkhan.vocally.media-check")
-        let created = AudioDeviceCreateIOProcIDWithBlock(&proc, device, queue) { _, input, _, _, _ in
-            meter.add(UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input)))
-        }
-        guard check(created, "add the IO proc"), let proc else { return nil }
-        defer { AudioDeviceDestroyIOProcID(device, proc) }
-        guard check(AudioDeviceStart(device, proc), "start the device") else { return nil }
-        meter.wait(listen: listen, timeout: timeout)
-        AudioDeviceStop(device, proc)
-        return meter.result
+    static func send(_ command: Command) {
+        _ = sendCommand?(command.rawValue, nil)
     }
 
-    private nonisolated static func check(_ status: OSStatus, _ step: String) -> Bool {
-        if status != noErr { log.error("Media check: couldn't \(step, privacy: .public) (\(status))") }
-        return status == noErr
+    /// Sends pause, and reports whether it paused anything: whether macOS announced within `timeout` that the Now
+    /// Playing app's playing state changed. Apps answer within a few tenths of a second (Brave: 0.13 s).
+    static func pause(timeout: TimeInterval = 1.5) async -> Bool {
+        // Listening starts before the pause is sent, so a quick answer isn't missed.
+        guard let change = PlayingStateChange() else { return false }
+        send(.pause)
+        return await change.wait(timeout: timeout)
+    }
+}
+
+/// Waits for macOS to announce that the Now Playing app started or stopped playing. The announcement doesn't say
+/// which; that's only told to Apple's own apps.
+private final class PlayingStateChange: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.saifullahkhan.vocally.now-playing")
+    // Only used on `queue`.
+    private var token = NOTIFY_TOKEN_INVALID
+    private var changed: Bool?
+    private var waiter: CheckedContinuation<Bool, Never>?
+
+    init?() {
+        let status = queue.sync {
+            notify_register_dispatch("com.apple.MediaRemote.nowPlayingApplicationIsPlayingDidChange", &token, queue) { [weak self] _ in
+                self?.finish(changed: true)
+            }
+        }
+        guard status == UInt32(NOTIFY_STATUS_OK) else {
+            log.error("Couldn't listen for Now Playing changes (\(status)), so media isn't paused")
+            return nil
+        }
     }
 
-    /// Collects the peak across the buffers the tap delivers, and lets the caller wait for enough of them.
-    private final class Meter: @unchecked Sendable {
-        private let lock = NSCondition()
-        private var peak: Float = 0
-        private var firstBuffer: Date?
-        private var heardAnything = false
-
-        func add(_ buffers: UnsafeMutableAudioBufferListPointer) {
-            var loudest: Float = 0
-            for buffer in buffers {
-                guard let data = buffer.mData else { continue }
-                let samples = data.assumingMemoryBound(to: Float.self)
-                for i in 0..<Int(buffer.mDataByteSize) / MemoryLayout<Float>.size { loudest = max(loudest, abs(samples[i])) }
-            }
-            lock.lock()
-            peak = max(peak, loudest)
-            if firstBuffer == nil { firstBuffer = Date() }
-            heardAnything = true
-            lock.broadcast()
-            lock.unlock()
-        }
-
-        /// Returns once something loud was heard, `listen` seconds after the first buffer, or after `timeout`.
-        func wait(listen: TimeInterval, timeout: TimeInterval) {
-            let deadline = Date().addingTimeInterval(timeout)
-            lock.lock()
-            defer { lock.unlock() }
-            while peak <= AudibilityCheck.silence {
-                let end = firstBuffer.map { min(deadline, $0.addingTimeInterval(listen)) } ?? deadline
-                guard Date() < end else { break }
-                lock.wait(until: end)
+    /// Whether the announcement came within `timeout`.
+    func wait(timeout: TimeInterval) async -> Bool {
+        await withCheckedContinuation { continuation in
+            queue.async { [self] in
+                if let changed { return continuation.resume(returning: changed) }
+                waiter = continuation
+                queue.asyncAfter(deadline: .now() + timeout) { [self] in finish(changed: false) }
             }
         }
+    }
 
-        /// The peak, or nil if no audio arrived at all (so nothing can be said either way).
-        var result: Float? {
-            lock.lock()
-            defer { lock.unlock() }
-            return heardAnything ? peak : nil
-        }
+    /// On `queue`.
+    private func finish(changed: Bool) {
+        guard self.changed == nil else { return }
+        self.changed = changed
+        notify_cancel(token)
+        waiter?.resume(returning: changed)
+        waiter = nil
     }
 }
 

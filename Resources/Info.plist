@@ -28,8 +28,6 @@
 	<string>14.0</string>
 	<key>LSUIElement</key>
 	<true/>
-	<key>NSAudioCaptureUsageDescription</key>
-	<string>Vocally listens for a moment to whether music or a video is actually playing, so it can pause it while you dictate. Nothing is recorded or kept.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSMicrophoneUsageDescription</key>

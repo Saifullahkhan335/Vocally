@@ -43,9 +43,9 @@ struct VocallyApp: App {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    /// Only one copy may run: two copies both answer the hotkey, both paste, and both press play/pause, so the
-    /// second press un-pauses the music the first one paused. The newest copy wins (e.g. a fresh build started
-    /// while the installed app is running), so the others are asked to quit, and made to if they don't.
+    /// Only one copy may run: two copies both answer the hotkey, both paste, and both pause and resume the music.
+    /// The newest copy wins (e.g. a fresh build started while the installed app is running), so the others are
+    /// asked to quit, and made to if they don't.
     func applicationWillFinishLaunching(_ notification: Notification) {
         let me = ProcessInfo.processInfo.processIdentifier
         let others = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
