@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreAudio
 import ExceptionCatcher
 import os
 
@@ -29,6 +30,9 @@ final class AudioRecorder: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.saifullahkhan.vocally.audio", qos: .userInitiated)
     /// The engine of the recording in progress; each recording gets a new one (see `startEngine()`).
     private var engine: AVAudioEngine?
+    /// The next recording's engine, made ahead of time (see `prepare()`), with the microphone it was made for.
+    private var spare: SpareEngine?
+    private var deviceListener: AudioObjectPropertyListenerBlock?
     private let lock = NSLock()
     private var samples: [Float] = []
     private let targetFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
@@ -50,8 +54,68 @@ final class AudioRecorder: @unchecked Sendable {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             queue.async {
                 continuation.resume(with: Result { try self.startEngine() })
+                // It didn't start, and took the spare with it.
+                if self.engine == nil { self.makeSpare() }
             }
         }
+    }
+
+    /// Makes the next recording's engine in the background, so starting to record doesn't wait for it.
+    ///
+    /// Getting an engine's microphone input is what's slow: normally a fraction of a second, but 3 s every time
+    /// while another app such as Discord is using the microphone, and 11 s the first time after launch. Once made,
+    /// it starts in a tenth of a second. Until it's started, the microphone isn't in use.
+    func prepare() {
+        queue.async {
+            self.watchDefaultInput()
+            self.makeSpare()
+        }
+    }
+
+    /// On `queue`.
+    private func makeSpare() {
+        guard engine == nil, spare == nil, Self.permissionGranted, let device = Self.currentInput() else { return }
+        let started = Date()
+        let engine = AVAudioEngine()
+        _ = engine.inputNode
+        spare = SpareEngine(engine: engine, device: device)
+        log.notice("Microphone input ready in \(Date().timeIntervalSince(started), format: .fixed(precision: 2)) s (\(device.sampleRate, format: .fixed(precision: 0)) Hz)")
+    }
+
+    /// The spare engine is for the microphone that was in use when it was made, so it's remade when that changes.
+    /// On `queue`.
+    private func watchDefaultInput() {
+        guard deviceListener == nil else { return }
+        let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self else { return }
+            self.spare = nil
+            // Give the new microphone a moment to settle into its format.
+            self.queue.asyncAfter(deadline: .now() + 0.5) { self.makeSpare() }
+        }
+        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultInputDevice,
+                                                 mScope: kAudioObjectPropertyScopeGlobal,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        if AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, queue, listener) == noErr {
+            deviceListener = listener
+        }
+    }
+
+    /// The spare engine, if it's still right for the microphone in use now; otherwise a new one. On `queue`.
+    private func takeEngine() -> AVAudioEngine {
+        defer { spare = nil }
+        if let spare, let device = Self.currentInput(), spare.device == device,
+           spare.engine.inputNode.outputFormat(forBus: 0).sampleRate == device.sampleRate {
+            return spare.engine
+        }
+        return AVAudioEngine()
+    }
+
+    /// The default input device and the rate it runs at now.
+    private static func currentInput() -> InputDevice? {
+        let id = CoreAudioProperty.get(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultInputDevice,
+                                       default: AudioObjectID(kAudioObjectUnknown))
+        guard id != kAudioObjectUnknown else { return nil }
+        return InputDevice(id: id, sampleRate: CoreAudioProperty.get(id, kAudioDevicePropertyNominalSampleRate, default: Float64(0)))
     }
 
     private func startEngine() throws {
@@ -60,8 +124,9 @@ final class AudioRecorder: @unchecked Sendable {
 
         // A new engine for every recording: one kept from an earlier recording goes on reporting the old
         // microphone's format after the input changes (AirPods connecting, or a headset switching between
-        // 24 and 48 kHz), and a tap installed in that format makes AVAudioEngine raise an exception.
-        let engine = AVAudioEngine()
+        // 24 and 48 kHz), and a tap installed in that format makes AVAudioEngine raise an exception. The spare
+        // is only used while the microphone and its rate are still the ones it was made for.
+        let engine = takeEngine()
         let input = engine.inputNode
         let inputFormat = input.outputFormat(forBus: 0)
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else { throw RecorderError.noInputDevice }
@@ -141,7 +206,19 @@ final class AudioRecorder: @unchecked Sendable {
                     defer { self.samples = [] }
                     return self.samples
                 })
+                // Ready for the next recording. Queued after the stop, so the samples are handed over first.
+                self.queue.async { self.makeSpare() }
             }
         }
     }
+}
+
+private struct InputDevice: Equatable {
+    let id: AudioObjectID
+    let sampleRate: Float64
+}
+
+private struct SpareEngine {
+    let engine: AVAudioEngine
+    let device: InputDevice
 }

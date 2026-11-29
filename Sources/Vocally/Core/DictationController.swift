@@ -179,6 +179,7 @@ final class DictationController: ObservableObject {
 
         Task {
             micGranted = await AudioRecorder.requestPermission()
+            if micGranted { recorder.prepare() }
             // Pasting and the Fn shortcut need it, so ask now rather than after a dictation fails to paste.
             if autoPaste || doubleTapFn, !accessibilityGranted { requestAccessibility() }
             await loadModel()
@@ -225,7 +226,10 @@ final class DictationController: ObservableObject {
     func refreshPermissions() {
         // Only set on a change: each change to the controller updates every window and menu that shows it.
         let mic = AudioRecorder.permissionGranted
-        if mic != micGranted { micGranted = mic }
+        if mic != micGranted {
+            micGranted = mic
+            if mic { recorder.prepare() }
+        }
         let trusted = TextInserter.hasAccessibility
         // Watching the keyboard works as soon as access is granted, even before the restart below.
         if trusted, doubleTapFn { fnMonitor.start() }
