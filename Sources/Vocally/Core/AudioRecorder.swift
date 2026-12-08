@@ -33,6 +33,10 @@ final class AudioRecorder: @unchecked Sendable {
     /// The next recording's engine, made ahead of time (see `prepare()`), with the microphone it was made for.
     private var spare: SpareEngine?
     private var deviceListener: AudioObjectPropertyListenerBlock?
+    /// Engines no longer needed, kept alive a while before they're freed (see `retire(_:)`).
+    private var retired: [(engine: AVAudioEngine, at: TimeInterval)] = []
+    /// When the default microphone last changed.
+    private var lastDeviceChange: TimeInterval = 0
     private let lock = NSLock()
     private var samples: [Float] = []
     private let targetFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
@@ -88,6 +92,8 @@ final class AudioRecorder: @unchecked Sendable {
         guard deviceListener == nil else { return }
         let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             guard let self else { return }
+            self.lastDeviceChange = ProcessInfo.processInfo.systemUptime
+            if let spare = self.spare { self.retire(spare.engine) }
             self.spare = nil
             // Give the new microphone a moment to settle into its format.
             self.queue.asyncAfter(deadline: .now() + 0.5) { self.makeSpare() }
@@ -103,11 +109,34 @@ final class AudioRecorder: @unchecked Sendable {
     /// The spare engine, if it's still right for the microphone in use now; otherwise a new one. On `queue`.
     private func takeEngine() -> AVAudioEngine {
         defer { spare = nil }
-        if let spare, let device = Self.currentInput(), spare.device == device,
+        guard let spare else { return AVAudioEngine() }
+        if let device = Self.currentInput(), spare.device == device,
            spare.engine.inputNode.outputFormat(forBus: 0).sampleRate == device.sampleRate {
             return spare.engine
         }
+        retire(spare.engine)
         return AVAudioEngine()
+    }
+
+    /// Frees an engine later instead of now. On `queue`.
+    ///
+    /// When the microphone changes, an engine's audio unit queues a callback to it on a queue of its own. If the
+    /// engine is freed before that callback runs, the callback uses freed memory and the app crashes (twice on
+    /// 2026-12-08, both right after the default input changed). So engines are kept for 30 s, and only freed once
+    /// the microphone has been settled for 10 s.
+    private func retire(_ engine: AVAudioEngine) {
+        retired.append((engine, ProcessInfo.processInfo.systemUptime))
+        queue.asyncAfter(deadline: .now() + 30) { self.freeRetired() }
+    }
+
+    /// On `queue`.
+    private func freeRetired() {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastDeviceChange >= 10 else {
+            queue.asyncAfter(deadline: .now() + 10) { self.freeRetired() }
+            return
+        }
+        retired.removeAll { now - $0.at >= 30 }
     }
 
     /// The default input device and the rate it runs at now.
@@ -127,6 +156,8 @@ final class AudioRecorder: @unchecked Sendable {
         // 24 and 48 kHz), and a tap installed in that format makes AVAudioEngine raise an exception. The spare
         // is only used while the microphone and its rate are still the ones it was made for.
         let engine = takeEngine()
+        var started = false
+        defer { if !started { retire(engine) } }
         let input = engine.inputNode
         let inputFormat = input.outputFormat(forBus: 0)
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else { throw RecorderError.noInputDevice }
@@ -178,6 +209,7 @@ final class AudioRecorder: @unchecked Sendable {
             input.removeTap(onBus: 0)
             throw startError
         }
+        started = true
         self.engine = engine
     }
 
@@ -199,6 +231,7 @@ final class AudioRecorder: @unchecked Sendable {
                     engine.inputNode.removeTap(onBus: 0)
                     engine.stop()
                     self.engine = nil
+                    self.retire(engine)
                 }
                 DispatchQueue.main.async { self.onLevel?(0) }
                 // Handed over rather than kept, so a recording that's just starting never sees the last one's audio.

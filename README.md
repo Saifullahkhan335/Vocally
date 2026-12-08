@@ -20,7 +20,7 @@ Private, offline voice dictation for macOS. Hold a shortcut, speak, let go, and 
 ## Install
 
 ```sh
-make install      # builds, copies to /Applications and launches
+make install      # builds, moves the app to /Applications and launches
 ```
 
 Other targets:
