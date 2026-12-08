@@ -155,7 +155,20 @@ final class AudioRecorder: @unchecked Sendable {
         // microphone's format after the input changes (AirPods connecting, or a headset switching between
         // 24 and 48 kHz), and a tap installed in that format makes AVAudioEngine raise an exception. The spare
         // is only used while the microphone and its rate are still the ones it was made for.
-        let engine = takeEngine()
+        //
+        // Even then a spare can go stale: after a few idle minutes with AirPods at 24 kHz, the spare's tap
+        // failed with "format mismatch" though the device and rate hadn't changed (2026-12-09, several times an
+        // hour), while a brand-new engine made right after started fine. So a failed start is retried once with
+        // a new engine before the user sees an error.
+        do {
+            try startEngine(with: takeEngine())
+        } catch RecorderError.microphoneNotReady {
+            log.notice("Retrying with a new microphone engine")
+            try startEngine(with: AVAudioEngine())
+        }
+    }
+
+    private func startEngine(with engine: AVAudioEngine) throws {
         var started = false
         defer { if !started { retire(engine) } }
         let input = engine.inputNode
