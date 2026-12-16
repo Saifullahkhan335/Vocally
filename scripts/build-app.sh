@@ -11,6 +11,17 @@ ICON_DIR="$ROOT/.build/icon"
 
 cd "$ROOT"
 
+# The macOS 27 SDK's SwiftUI makes @State a macro, and the Command Line Tools don't ship the plugin that expands it
+# (only Xcode does). Without Xcode, build against the newest macOS 26 SDK that's installed instead.
+CLT="/Library/Developer/CommandLineTools"
+if [[ -z "${SDKROOT:-}" && "$(xcode-select -p)" == "$CLT" && ! -e "$CLT/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib" ]]; then
+  SDK=( "$CLT"/SDKs/MacOSX26.<->*.sdk(N) )
+  if (( ${#SDK} )); then
+    export SDKROOT="${SDK[-1]}"
+    echo "▸ Using ${SDKROOT:t} (this macOS SDK needs Xcode for SwiftUI)"
+  fi
+fi
+
 echo "▸ Compiling (release)…"
 swift build -c release --arch arm64
 BIN="$(swift build -c release --arch arm64 --show-bin-path)/Vocally"

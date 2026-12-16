@@ -98,12 +98,33 @@ actor Transcriber {
         return Self.clean(text)
     }
 
-    /// Strips Whisper artifacts such as "[BLANK_AUDIO]" and collapses whitespace.
+    /// Strips Whisper's notes about sounds, such as "[BLANK_AUDIO]" or "(upbeat music)", and collapses whitespace.
+    /// Other text in brackets was dictated, as in "(see above)", and stays.
     static func clean(_ text: String) -> String {
-        var out = text.replacingOccurrences(of: #"\[[A-Z_ ]+\]|\([a-z ]+\)"#, with: "", options: .regularExpression)
+        var out = text.replacingOccurrences(of: soundNote, with: "", options: .regularExpression)
         out = out.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
         return out.trimmingCharacters(in: .whitespacesAndNewlines)
     }
+
+    /// A note Whisper writes in place of a sound: an all-caps tag in square brackets ("[BLANK_AUDIO]"), or up to four
+    /// words in brackets of either kind, one of them a sound ("(laughs)", "[Music]", "(birds chirping)").
+    private static let soundNote: String = {
+        let sounds = [
+            "music", "musical", "humming", "hums", "whistling", "applause", "clapping", "cheering",
+            "laugh", "laughs", "laughing", "laughter", "chuckle", "chuckles", "chuckling", "giggles", "giggling",
+            "sigh", "sighs", "sighing", "cough", "coughs", "coughing", "sneeze", "sneezes", "sniffs", "sniffing",
+            "breathing", "breathes", "exhales", "inhales", "gasps", "groans", "clears throat", "silence",
+            "inaudible", "unintelligible", "indistinct", "mumbling", "mumbles", "noise", "noises", "static",
+            "beep", "beeps", "beeping", "typing", "clicking", "keyboard", "chirping", "barking", "thunder",
+            "footsteps", "knocking", "ringing", "whooshing", "whoosh", "rustling",
+        ].joined(separator: "|")
+        let word = #"[\p{L}'-]+"#
+        let note = #"(?i:\b(?:\#(sounds))\b)"#
+        let words = #"(?:\#(word) ){0,3}\#(word)"#
+        let tag = #"\[[A-Z_ ]+\]"#
+        let bracketed = #"[(\[] ?(?=\#(words) ?[)\]])(?=[^)\]]*\#(note))\#(words) ?[)\]]"#
+        return "\(tag)|\(bracketed)"
+    }()
 }
 
 enum TranscriberError: LocalizedError {

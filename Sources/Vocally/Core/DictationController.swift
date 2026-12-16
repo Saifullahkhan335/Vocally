@@ -193,8 +193,8 @@ final class DictationController: ObservableObject {
         phase = .loadingModel(0)
         modelLoaded = false
         do {
-            try await transcriber.load(modelID: id) { progress in
-                Task { @MainActor [weak self] in
+            try await transcriber.load(modelID: id) { [weak self] progress in
+                Task { @MainActor in
                     guard let self, case .loadingModel = self.phase else { return }
                     self.phase = .loadingModel(progress)
                 }
@@ -282,7 +282,7 @@ final class DictationController: ObservableObject {
         if !fnMonitor.start(), askForAccess { requestAccessibility() }
     }
 
-    private static func otherApp(_ app: NSRunningApplication?) -> NSRunningApplication? {
+    nonisolated private static func otherApp(_ app: NSRunningApplication?) -> NSRunningApplication? {
         app?.processIdentifier == ProcessInfo.processInfo.processIdentifier ? nil : app
     }
 
@@ -349,8 +349,9 @@ final class DictationController: ObservableObject {
             log.notice("Listening \(Date().timeIntervalSince(started), format: .fixed(precision: 2)) s after the start")
             if playSounds { sounds.play(.start) }
             // The preview keeps the model busy while recording, so only run it when the pill is there to show it.
-            let preview: ((String) -> Void)? = showOverlay && livePreview ? { [weak self] text in
-                withAnimation(.smooth(duration: 0.2)) { self?.live.text = text }
+            // Holds on to the pill's text only, not the controller, which holds the live transcription.
+            let preview: ((String) -> Void)? = showOverlay && livePreview ? { [live] text in
+                withAnimation(.smooth(duration: 0.2)) { live.text = text }
             } : nil
             liveTranscription = LiveTranscription(recorder: recorder, transcriber: transcriber, language: languageCode, onPreview: preview)
         }

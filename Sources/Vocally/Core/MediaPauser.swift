@@ -41,14 +41,15 @@ final class MediaPauser {
         case .paused:
             return
         }
-        // When no other app has sound running, nothing is playing, so nothing is sent.
+        // When no other app has sound running, nothing is playing, so nothing is sent. Where macOS can't say (before
+        // 14.4) the pause is sent anyway: it can't start anything, and the answer to it still says what to resume.
         let apps = Self.appsWithSoundRunning()
-        guard !apps.isEmpty, NowPlaying.isAvailable else { return }
+        guard apps?.isEmpty != true, NowPlaying.isAvailable else { return }
         state = .checking(resume: false)
         Task {
             let paused = await NowPlaying.pause()
             guard case .checking(let resume) = state else { return }
-            let names = apps.joined(separator: ", ")
+            let names = apps?.joined(separator: ", ") ?? "unknown before macOS 14.4"
             if paused {
                 log.notice("Paused media for dictation (sound running in \(names, privacy: .public))")
             } else {
@@ -74,10 +75,10 @@ final class MediaPauser {
     }
 
     /// Apps other than Vocally with sound output running. That includes apps that are paused but haven't closed
-    /// their audio yet, and calls, so it only says what *might* be playing.
-    private static func appsWithSoundRunning() -> [String] {
+    /// their audio yet, and calls, so it only says what *might* be playing. Nil when macOS can't tell.
+    private static func appsWithSoundRunning() -> [String]? {
         // Core Audio only reports which process is playing on macOS 14.4 and later.
-        guard #available(macOS 14.4, *) else { return [] }
+        guard #available(macOS 14.4, *) else { return nil }
         let me = ProcessInfo.processInfo.processIdentifier
         return CoreAudioProperty.processObjects().compactMap { process in
             guard CoreAudioProperty.get(process, kAudioProcessPropertyIsRunningOutput, default: UInt32(0)) != 0 else { return nil }
