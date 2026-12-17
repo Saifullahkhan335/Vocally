@@ -61,8 +61,43 @@ struct SettingsView: View {
                 footnote("Live preview shows what you're saying above the indicator while you talk. Turn it off to keep the screen clear; your words are still typed out when you stop.")
             }
 
+            Section {
+                Toggle("Show the pill at all times", isOn: $controller.alwaysShowPill)
+                if controller.alwaysShowPill, controller.pillSnoozed, let until = controller.pillHiddenUntil {
+                    HStack {
+                        Text("Hidden until \(until.formatted(date: .omitted, time: .shortened))")
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Show Now") { controller.unsnoozePill() }
+                    }
+                }
+                Picker("Position", selection: $controller.pillPosition) {
+                    ForEach(PillPosition.allCases) { Text($0.label).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                Picker("Size", selection: $controller.pillSize) {
+                    ForEach(PillSize.allCases) { Text($0.label).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                LabeledContent("Opacity") {
+                    HStack {
+                        Slider(value: $controller.pillOpacity, in: 0.4...1)
+                        Text(controller.pillOpacity, format: .percent.precision(.fractionLength(0)))
+                            .monospacedDigit()
+                            .frame(width: 40, alignment: .trailing)
+                    }
+                }
+                Toggle("Hide the pill from screen sharing and screenshots", isOn: $controller.hideFromScreenCapture)
+            } header: {
+                Text("Pill")
+            } footer: {
+                footnote("When it's always shown, click the pill to start dictating. Drag it to the left or right edge of the screen to move it, or right-click it to hide it for an hour.")
+            }
+            .disabled(!controller.showOverlay)
+
             Section("General") {
                 Toggle("Launch Vocally at login", isOn: Binding(get: { launchAtLogin }, set: setLaunchAtLogin))
+                Toggle("Show Vocally in the Dock", isOn: $controller.showInDock)
                 PermissionsList(compact: false)
             }
         }

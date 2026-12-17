@@ -57,10 +57,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        if UserDefaults.standard.bool(forKey: PrefKey.showInDock) {
+            MainActor.assumeIsolated { DictationController.applyDockPolicy() }
+        }
+    }
+
     /// Keep running in the menu bar after the main window is closed.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
-    /// Opening Vocally again, e.g. from Finder or Spotlight, shows the main window. There's no Dock icon to click.
+    /// Opening Vocally again, e.g. from Finder or Spotlight, shows the main window. Without a Dock icon there's nothing else to click.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         sender.activate(ignoringOtherApps: true)
         if !flag {

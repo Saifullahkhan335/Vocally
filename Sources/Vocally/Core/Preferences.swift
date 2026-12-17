@@ -97,6 +97,47 @@ enum PrefKey {
     static let pauseMedia = "pauseMedia"
     static let showOverlay = "showOverlay"
     static let livePreview = "livePreview"
+    static let alwaysShowPill = "alwaysShowPill"
+    static let pillPosition = "pillPosition"
+    static let pillSize = "pillSize"
+    static let pillOpacity = "pillOpacity"
+    static let pillHiddenUntil = "pillHiddenUntil"
+    static let hideFromCapture = "hideFromScreenCapture"
+    static let showInDock = "showInDock"
+}
+
+/// Where along the bottom of the screen the pill sits. Dragging it to an edge picks one.
+enum PillPosition: String, CaseIterable, Identifiable {
+    case left, center, right
+
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .left: "Left"
+        case .center: "Center"
+        case .right: "Right"
+        }
+    }
+}
+
+enum PillSize: String, CaseIterable, Identifiable {
+    case small, medium, large
+
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .small: "Small"
+        case .medium: "Medium"
+        case .large: "Large"
+        }
+    }
+    var scale: CGFloat {
+        switch self {
+        case .small: 0.85
+        case .medium: 1
+        case .large: 1.2
+        }
+    }
 }
 
 enum AppPaths {

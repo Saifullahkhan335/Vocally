@@ -92,7 +92,47 @@ final class DictationController: ObservableObject {
         didSet { Self.defaults.set(pauseMedia, forKey: PrefKey.pauseMedia) }
     }
     @Published var showOverlay = defaults.object(forKey: PrefKey.showOverlay) as? Bool ?? true {
-        didSet { Self.defaults.set(showOverlay, forKey: PrefKey.showOverlay) }
+        didSet {
+            Self.defaults.set(showOverlay, forKey: PrefKey.showOverlay)
+            overlay.refreshIdle()
+        }
+    }
+    /// Keeps a small pill on screen between dictations; clicking it starts one.
+    @Published var alwaysShowPill = defaults.bool(forKey: PrefKey.alwaysShowPill) {
+        didSet {
+            Self.defaults.set(alwaysShowPill, forKey: PrefKey.alwaysShowPill)
+            overlay.refreshIdle()
+        }
+    }
+    @Published var pillPosition = PillPosition(rawValue: defaults.string(forKey: PrefKey.pillPosition) ?? "") ?? .center {
+        didSet { Self.defaults.set(pillPosition.rawValue, forKey: PrefKey.pillPosition) }
+    }
+    @Published var pillSize = PillSize(rawValue: defaults.string(forKey: PrefKey.pillSize) ?? "") ?? .medium {
+        didSet { Self.defaults.set(pillSize.rawValue, forKey: PrefKey.pillSize) }
+    }
+    @Published var pillOpacity = defaults.object(forKey: PrefKey.pillOpacity) as? Double ?? 1 {
+        didSet { Self.defaults.set(pillOpacity, forKey: PrefKey.pillOpacity) }
+    }
+    /// While set and in the future, the always-on pill is hidden; it still comes up for a dictation.
+    @Published private(set) var pillHiddenUntil = defaults.object(forKey: PrefKey.pillHiddenUntil) as? Date {
+        didSet {
+            Self.defaults.set(pillHiddenUntil, forKey: PrefKey.pillHiddenUntil)
+            scheduleUnsnooze()
+            overlay.refreshIdle()
+        }
+    }
+    /// Leaves the pill out of screen sharing, recordings and screenshots.
+    @Published var hideFromScreenCapture = defaults.bool(forKey: PrefKey.hideFromCapture) {
+        didSet {
+            Self.defaults.set(hideFromScreenCapture, forKey: PrefKey.hideFromCapture)
+            overlay.refreshIdle()
+        }
+    }
+    @Published var showInDock = defaults.bool(forKey: PrefKey.showInDock) {
+        didSet {
+            Self.defaults.set(showInDock, forKey: PrefKey.showInDock)
+            Self.applyDockPolicy()
+        }
     }
     @Published var livePreview = defaults.object(forKey: PrefKey.livePreview) as? Bool ?? true {
         didSet { Self.defaults.set(livePreview, forKey: PrefKey.livePreview) }
@@ -113,6 +153,7 @@ final class DictationController: ObservableObject {
     private var transcription: Task<Void, Never>?
     private let fnMonitor = DoubleTapMonitor()
     private lazy var overlay = OverlayController(controller: self)
+    private var unsnoozeTimer: Timer?
     private var origin: Origin = .hotkey
     /// The app and window that were in front when dictation started; the transcript is pasted back there.
     private var target: PasteTarget?
@@ -203,7 +244,11 @@ final class DictationController: ObservableObject {
             refreshDownloadedModels()
             modelLoaded = true
             phase = .ready
-            if showOverlay { overlay.prepare() }
+            if showOverlay {
+                overlay.prepare()
+                scheduleUnsnooze()
+                overlay.refreshIdle()
+            }
         } catch {
             guard id == modelID else { return }
             refreshDownloadedModels()
@@ -219,6 +264,31 @@ final class DictationController: ObservableObject {
 
     func refreshDownloadedModels() {
         downloadedModels = Set(WhisperModel.all.map(\.id).filter(Transcriber.isDownloaded))
+    }
+
+    // MARK: - Pill and Dock
+
+    var pillSnoozed: Bool { (pillHiddenUntil ?? .distantPast) > Date() }
+
+    func snoozePill(for seconds: TimeInterval) { pillHiddenUntil = Date().addingTimeInterval(seconds) }
+    func unsnoozePill() { pillHiddenUntil = nil }
+
+    /// Brings the always-on pill back when its snooze runs out.
+    private func scheduleUnsnooze() {
+        unsnoozeTimer?.invalidate()
+        unsnoozeTimer = nil
+        guard let until = pillHiddenUntil, until > Date() else { return }
+        unsnoozeTimer = Timer.scheduledTimer(withTimeInterval: until.timeIntervalSinceNow + 0.5, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.unsnoozePill() }
+        }
+    }
+
+    /// Vocally is a menu bar app (LSUIElement); with the setting on it also gets a Dock icon and an app menu.
+    static func applyDockPolicy() {
+        let dock = defaults.bool(forKey: PrefKey.showInDock)
+        NSApp.setActivationPolicy(dock ? .regular : .accessory)
+        // Leaving the Dock deactivates the app, which would hide the Settings window just being used.
+        if !dock { DispatchQueue.main.async { NSApp.activate(ignoringOtherApps: true) } }
     }
 
     // MARK: - Permissions

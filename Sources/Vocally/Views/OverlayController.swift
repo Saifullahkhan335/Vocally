@@ -7,11 +7,12 @@ import SwiftUI
 @MainActor
 final class OverlayController {
     /// Room around the pill and the card for their shadows. Above the pill, the panel leaves space for the card.
-    private static let margin: CGFloat = 28
+    static let margin: CGFloat = 28
     /// How far the pill sits above the bottom of the screen, or the top of the Dock: low, so it covers as little
     /// as possible of what's being written.
-    private static let bottomGap: CGFloat = 12
-    private static let panelSize = NSSize(width: OverlayView.cardWidth + 2 * margin, height: 250)
+    static let bottomGap: CGFloat = 12
+    /// Room for the card at the largest pill size.
+    private static let panelSize = NSSize(width: OverlayView.cardWidth * 1.2 + 2 * margin, height: 290)
     /// The pill springs up into place; leaving is quicker than arriving, so it gets out of the way.
     private static let entrance = Animation.spring(duration: 0.32, bounce: 0.18)
     private static let exitDuration: TimeInterval = 0.18
@@ -26,6 +27,10 @@ final class OverlayController {
     /// Whether the pointer is over the pill or the card; a message stays up while it is.
     private var pointerInside = false
     private var isPresented = false
+    /// Set while recording, transcribing or showing a message; otherwise the pill is idle, if it's shown at all.
+    private var active = false
+    /// Where the pointer and the panel were when a drag of the pill began.
+    private var dragStart: (mouse: NSPoint, origin: NSPoint)?
     private let model = OverlayModel()
     private var subscriptions: Set<AnyCancellable> = []
     private unowned let controller: DictationController
@@ -41,6 +46,26 @@ final class OverlayController {
         controller.$phase
             .sink { [weak self] phase in MainActor.assumeIsolated { self?.model.follow(phase) } }
             .store(in: &subscriptions)
+        model.dragChanged = { [weak self] in self?.dragChanged() }
+        model.dragEnded = { [weak self] in self?.dragEnded() }
+    }
+
+    /// The idle pill is up between dictations when the user asked for it and hasn't hidden it for a while.
+    private var idleWanted: Bool {
+        controller.showOverlay && controller.alwaysShowPill && !controller.pillSnoozed
+    }
+
+    /// Shows or takes away the idle pill after a setting changed. A dictation or message on screen is left alone;
+    /// it goes to the idle pill, or away, when it's over.
+    func refreshIdle() {
+        panel?.sharingType = controller.hideFromScreenCapture ? .none : .readOnly
+        guard !active else { return }
+        if idleWanted {
+            if !model.idle { withAnimation(OverlayView.morph) { model.idle = true } }
+            present()
+        } else if isPresented {
+            dismiss()
+        }
     }
 
     /// Builds the panel ahead of time, so the first dictation's pill doesn't wait for it.
@@ -53,6 +78,8 @@ final class OverlayController {
         hideWork?.cancel()
         model.message = nil
         model.startRecording()
+        active = true
+        withAnimation(OverlayView.morph) { model.idle = false }
         present()
     }
 
@@ -73,7 +100,7 @@ final class OverlayController {
                 withAnimation(Self.entrance) { self.model.isShown = true }
             }
         }
-        mouseTimer?.invalidate()
+        guard mouseTimer == nil else { return }
         mouseTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, let panel = self.panel else { return }
@@ -94,7 +121,22 @@ final class OverlayController {
         if panel.ignoresMouseEvents == pointerInside { panel.ignoresMouseEvents = !pointerInside }
     }
 
+    /// Ends a dictation or a message: back to the idle pill, or off the screen.
     func hide() {
+        hideWork?.cancel()
+        active = false
+        if idleWanted {
+            withAnimation(OverlayView.morph) {
+                model.message = nil
+                model.idle = true
+            }
+            present()
+        } else {
+            dismiss()
+        }
+    }
+
+    private func dismiss() {
         hideWork?.cancel()
         mouseTimer?.invalidate()
         mouseTimer = nil
@@ -109,6 +151,7 @@ final class OverlayController {
             panel.orderOut(nil)
             // Only now, so a message doesn't turn back into the recording controls while it fades out.
             self.model.message = nil
+            self.model.idle = false
         }
         removeWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.exitDuration, execute: work)
@@ -119,6 +162,8 @@ final class OverlayController {
     func flash(_ text: String, symbol: String? = nil, for seconds: TimeInterval? = nil) {
         hideWork?.cancel()
         model.message = Notice(text, symbol: symbol, phase: controller.phase)
+        active = true
+        withAnimation(OverlayView.morph) { model.idle = false }
         present()
         hide(after: seconds ?? Notice.readingTime(of: text))
     }
@@ -149,15 +194,13 @@ final class OverlayController {
         // The pill and the card change size inside the panel, so they draw their own shadows to match.
         panel.hasShadow = false
         panel.ignoresMouseEvents = true
+        panel.sharingType = controller.hideFromScreenCapture ? .none : .readOnly
         // On every Space, other apps' full-screen ones included. Those also need Vocally to be a menu bar app
         // (LSUIElement in Info.plist): macOS doesn't put an app with a Dock icon above another app's full screen.
         panel.collectionBehavior = [.canJoinAllSpaces, .canJoinAllApplications, .fullScreenAuxiliary, .stationary]
         let host = ClickThroughHostingView(rootView: OverlayView()
             .environmentObject(controller)
-            .environmentObject(model)
-            .padding([.horizontal, .top], Self.margin)
-            .padding(.bottom, Self.bottomGap)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom))
+            .environmentObject(model))
         host.sizingOptions = []
         panel.contentView = host
         return panel
@@ -167,15 +210,44 @@ final class OverlayController {
     /// while speaking and the pill moves there. It doesn't follow the pointer around within a screen.
     /// (`NSScreen.main` isn't reliably that screen for an app in the background.)
     private func position(_ panel: NSPanel) {
-        let pointer = NSEvent.mouseLocation
-        guard let screen = NSScreen.screens.first(where: { NSMouseInRect(pointer, $0.frame, false) }) ?? NSScreen.main
-        else { return }
-        let frame = screen.visibleFrame
+        guard dragStart == nil, let frame = pointerScreen?.visibleFrame else { return }
         let size = panel.frame.size
         // The panel stands on the bottom of the screen, or on the Dock, with the pill just above that edge; the card
-        // grows upwards above the pill.
-        let origin = NSPoint(x: frame.midX - size.width / 2, y: frame.minY)
+        // grows upwards above the pill. At the left or right, the pill keeps to that edge of the panel.
+        let x = switch controller.pillPosition {
+        case .left: frame.minX
+        case .center: frame.midX - size.width / 2
+        case .right: frame.maxX - size.width
+        }
+        let origin = NSPoint(x: x, y: frame.minY)
         if panel.frame.origin != origin { panel.setFrameOrigin(origin) }
+    }
+
+    private var pointerScreen: NSScreen? {
+        let pointer = NSEvent.mouseLocation
+        return NSScreen.screens.first(where: { NSMouseInRect(pointer, $0.frame, false) }) ?? NSScreen.main
+    }
+
+    /// The pill follows the pointer sideways while it's dragged.
+    private func dragChanged() {
+        guard let panel else { return }
+        let mouse = NSEvent.mouseLocation
+        if dragStart == nil { dragStart = (mouse, panel.frame.origin) }
+        guard let start = dragStart else { return }
+        panel.setFrameOrigin(NSPoint(x: start.origin.x + mouse.x - start.mouse.x, y: start.origin.y))
+    }
+
+    /// Dropped, the pill snaps to the left edge, the middle or the right edge, whichever third of the screen it's in.
+    private func dragEnded() {
+        guard dragStart != nil, let panel, let host = panel.contentView, let frame = pointerScreen?.visibleFrame else {
+            dragStart = nil
+            return
+        }
+        dragStart = nil
+        let pill = panel.convertToScreen(host.convert(model.pillFrame, to: nil))
+        let third = (pill.midX - frame.minX) / frame.width
+        controller.pillPosition = third < 1.0 / 3 ? .left : third > 2.0 / 3 ? .right : .center
+        position(panel)
     }
 }
 
@@ -185,6 +257,10 @@ private final class OverlayModel: ObservableObject {
     @Published var message: Notice?
     /// The pill fades and grows in when it's shown, and fades out before the panel goes.
     @Published var isShown = false
+    /// The small pill shown between dictations, when it's always on.
+    @Published var idle = false
+    var dragChanged: () -> Void = {}
+    var dragEnded: () -> Void = {}
     /// Set while the transcript is being made. It stays set as the pill fades out afterwards, so the pill doesn't
     /// switch back to listening on its way out.
     @Published private(set) var transcribing = false
@@ -283,27 +359,50 @@ private struct OverlayView: View {
     /// The badge at the start of the pill (the red microphone, or the spinner while transcribing), centred in the
     /// pill's rounded end.
     static let badgeSize: CGFloat = 22
-    private static let morph = Animation.spring(duration: 0.3, bounce: 0.1)
+    static let morph = Animation.spring(duration: 0.3, bounce: 0.1)
+    static let idleWidth: CGFloat = 44
+    static let idleHeight: CGFloat = 20
 
     @EnvironmentObject var controller: DictationController
     @EnvironmentObject var model: OverlayModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// The words heard so far, unless there's a message to show instead.
-    private var words: String { model.message == nil && controller.livePreview ? model.words : "" }
+    private var words: String { model.message == nil && !model.idle && controller.livePreview ? model.words : "" }
+
+    /// The pill and the card keep to the side of the screen the pill was dragged to.
+    private var alignment: Alignment {
+        switch controller.pillPosition {
+        case .left: .bottomLeading
+        case .center: .bottom
+        case .right: .bottomTrailing
+        }
+    }
+
+    private var anchor: UnitPoint {
+        switch controller.pillPosition {
+        case .left: .bottomLeading
+        case .center: .bottom
+        case .right: .bottomTrailing
+        }
+    }
 
     var body: some View {
-        VStack(spacing: Theme.Spacing.sm) {
+        VStack(alignment: alignment.horizontal, spacing: Theme.Spacing.sm) {
             if !words.isEmpty {
                 caption
-                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.96, anchor: .bottom)))
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.96, anchor: anchor)))
             }
             pill
         }
         .animation(Self.morph, value: model.transcribing)
-        .opacity(model.isShown ? 1 : 0)
-        .scaleEffect(model.isShown || reduceMotion ? 1 : 0.9, anchor: .bottom)
+        .scaleEffect(controller.pillSize.scale, anchor: anchor)
+        .opacity(model.isShown ? controller.pillOpacity : 0)
+        .scaleEffect(model.isShown || reduceMotion ? 1 : 0.9, anchor: anchor)
         .offset(y: model.isShown || reduceMotion ? 0 : 8)
+        .padding([.horizontal, .top], OverlayController.margin)
+        .padding(.bottom, OverlayController.bottomGap)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
     }
 
     /// The words as they're heard. They dim while the final transcript is being made.
@@ -325,6 +424,8 @@ private struct OverlayView: View {
         ZStack {
             if let message = model.message {
                 NoticeView(notice: message)
+            } else if model.idle {
+                idlePill
             } else if model.transcribing {
                 transcribingStatus
             } else {
@@ -333,7 +434,36 @@ private struct OverlayView: View {
         }
         .hudSurface(RoundedRectangle(cornerRadius: Self.pillHeight / 2, style: .continuous))
         .animation(Self.morph, value: model.message)
+        .animation(Self.morph, value: model.idle)
         .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { model.pillFrame = $0 }
+        // Drag it to the left or right edge of the screen. A few points of slack leave clicks to the buttons.
+        .gesture(DragGesture(minimumDistance: 4, coordinateSpace: .global)
+            .onChanged { _ in model.dragChanged() }
+            .onEnded { _ in model.dragEnded() })
+        .contextMenu {
+            if controller.alwaysShowPill {
+                Button("Hide for 1 Hour") { controller.snoozePill(for: 3600) }
+                Divider()
+            }
+            ForEach(PillPosition.allCases) { position in
+                Toggle("Move to \(position.label)", isOn: Binding(get: { controller.pillPosition == position },
+                                                                   set: { _ in controller.pillPosition = position }))
+            }
+        }
+    }
+
+    /// Between dictations: a small microphone pill. Clicking it starts dictating into the app in front.
+    private var idlePill: some View {
+        Button { controller.startRecording(from: .hotkey) } label: {
+            Image(systemName: "mic.fill")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(.primary.opacity(0.8))
+                .frame(width: Self.idleWidth, height: Self.idleHeight)
+                .contentShape(Capsule())
+        }
+        .buttonStyle(PillButtonStyle())
+        .help("Click to dictate, or press \(controller.hotkey.label). Drag to move; right-click for more.")
+        .accessibilityLabel("Start dictation")
     }
 
     private var listeningControls: some View {
