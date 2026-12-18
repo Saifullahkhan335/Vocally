@@ -82,6 +82,7 @@ final class OverlayController {
         // Recording takes over the pill from any message still on screen.
         hideWork?.cancel()
         model.message = nil
+        model.done = nil
         model.startRecording()
         active = true
         withAnimation(OverlayView.morph) { model.idle = false }
@@ -126,6 +127,16 @@ final class OverlayController {
         if panel.ignoresMouseEvents == pointerInside { panel.ignoresMouseEvents = !pointerInside }
     }
 
+    /// After the words were pasted or copied: a moment of confirmation in the pill, then back to the idle pill or away.
+    func finish(words: Int, pasted: Bool) {
+        guard isPresented else { return hide() }
+        // A message already up, such as the paste going wrong, says more; it goes away on its own timer.
+        guard model.message == nil else { return }
+        hideWork?.cancel()
+        withAnimation(OverlayView.morph) { model.done = Completion(words: words, pasted: pasted) }
+        hide(after: 1.1)
+    }
+
     /// Ends a dictation or a message: back to the idle pill, or off the screen.
     func hide() {
         hideWork?.cancel()
@@ -133,6 +144,7 @@ final class OverlayController {
         if idleWanted {
             withAnimation(OverlayView.morph) {
                 model.message = nil
+                model.done = nil
                 model.idle = true
             }
             present()
@@ -156,6 +168,7 @@ final class OverlayController {
             panel.orderOut(nil)
             // Only now, so a message doesn't turn back into the recording controls while it fades out.
             self.model.message = nil
+            self.model.done = nil
             self.model.idle = false
         }
         removeWork = work
@@ -166,6 +179,7 @@ final class OverlayController {
     /// state unless `symbol` names one. It stays up while the pointer is over it, so it can be read to the end.
     func flash(_ text: String, symbol: String? = nil, for seconds: TimeInterval? = nil) {
         hideWork?.cancel()
+        model.done = nil
         model.message = Notice(text, symbol: symbol, phase: controller.phase)
         active = true
         withAnimation(OverlayView.morph) { model.idle = false }
@@ -260,6 +274,8 @@ final class OverlayController {
 private final class OverlayModel: ObservableObject {
     /// Shown in the pill in place of the recording controls.
     @Published var message: Notice?
+    /// Set for a moment once the words are in, to confirm they were pasted or copied.
+    @Published var done: Completion?
     /// The pill fades and grows in when it's shown, and fades out before the panel goes.
     @Published var isShown = false
     /// The small pill shown between dictations, when it's always on.
@@ -357,6 +373,12 @@ private struct LevelSample: Identifiable {
     let level: Float
 }
 
+/// What the pill confirms at the end of a dictation.
+private struct Completion: Equatable {
+    let words: Int
+    let pasted: Bool
+}
+
 /// A message shown in the pill, with an icon for what kind of message it is.
 private struct Notice: Equatable {
     enum Tone { case info, waiting, warning }
@@ -390,21 +412,27 @@ private struct Notice: Equatable {
 
 private struct OverlayView: View {
     static let cardWidth: CGFloat = 320
-    static let pillWidth: CGFloat = 168
+    static let pillWidth: CGFloat = 176
     static let pillHeight: CGFloat = 32
     /// The badge at the start of the pill (the red microphone, or the spinner while transcribing), centred in the
     /// pill's rounded end.
     static let badgeSize: CGFloat = 22
     static let morph = Animation.spring(duration: 0.3, bounce: 0.1)
-    static let idleWidth: CGFloat = 44
-    static let idleHeight: CGFloat = 20
+    static let cardRadius: CGFloat = 18
+    static let idleWidth: CGFloat = 48
+    static let idleHeight: CGFloat = 22
+    /// The brand colours lifted for the dark surface, so the waveform and the spinner glow instead of sinking in.
+    static let brandBright = LinearGradient(colors: [Color(red: 0.70, green: 0.60, blue: 1.0), Color(red: 0.40, green: 0.76, blue: 1.0)],
+                                            startPoint: .leading, endPoint: .trailing)
 
     @EnvironmentObject var controller: DictationController
     @EnvironmentObject var model: OverlayModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// The words heard so far, unless there's a message to show instead.
-    private var words: String { model.message == nil && !model.idle && controller.livePreview ? model.words : "" }
+    private var words: String {
+        model.message == nil && model.done == nil && !model.idle && controller.livePreview ? model.words : ""
+    }
 
     /// The pill and the card keep to the side of the screen the pill was dragged to.
     private var alignment: Alignment {
@@ -443,10 +471,12 @@ private struct OverlayView: View {
         .padding([.horizontal, .top], OverlayController.margin)
         .padding(.bottom, OverlayController.bottomGap)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
+        // A dark island in light and dark mode alike: it reads the same over any app, however bright or colourful.
+        .environment(\.colorScheme, .dark)
     }
 
     private var showsSilenceHint: Bool {
-        model.noSound && model.message == nil && !model.idle && !model.transcribing
+        model.noSound && model.message == nil && model.done == nil && !model.idle && !model.transcribing
     }
 
     /// Nothing is coming from the microphone: said in the card's place, so it's seen while there's time to fix it.
@@ -461,14 +491,14 @@ private struct OverlayView: View {
                     .font(.system(size: 13, weight: .semibold))
                 Text("Check that your microphone isn't muted, or pick another input in System Settings → Sound.")
                     .font(.system(size: 12))
-                    .foregroundStyle(.primary.opacity(0.75))
+                    .foregroundStyle(.white.opacity(0.72))
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 11)
         .frame(width: Self.cardWidth, alignment: .leading)
-        .hudSurface(RoundedRectangle(cornerRadius: Self.pillHeight / 2, style: .continuous))
+        .hudSurface(RoundedRectangle(cornerRadius: Self.cardRadius, style: .continuous))
         .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { model.cardFrame = $0 }
         .onDisappear { model.cardFrame = .zero }
         .accessibilityElement(children: .combine)
@@ -477,12 +507,12 @@ private struct OverlayView: View {
     /// The words as they're heard. They dim while the final transcript is being made.
     private var caption: some View {
         LiveWords(text: words)
-            .foregroundStyle(.primary.opacity(model.transcribing ? 0.6 : 1))
-            .padding(.horizontal, 14)
-            .padding(.top, 12 - LiveWords.fade)
-            .padding(.bottom, 12)
+            .foregroundStyle(.white.opacity(model.transcribing ? 0.55 : 0.95))
+            .padding(.horizontal, 16)
+            .padding(.top, 13 - LiveWords.fade)
+            .padding(.bottom, 13)
             .frame(width: Self.cardWidth, alignment: .leading)
-            .hudSurface(RoundedRectangle(cornerRadius: Self.pillHeight / 2, style: .continuous))
+            .hudSurface(RoundedRectangle(cornerRadius: Self.cardRadius, style: .continuous))
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { model.cardFrame = $0 }
             .onDisappear { model.cardFrame = .zero }
             .accessibilityElement(children: .ignore)
@@ -494,7 +524,9 @@ private struct OverlayView: View {
             if let message = model.message {
                 NoticeView(notice: message)
             } else if model.idle {
-                idlePill
+                IdlePill()
+            } else if let done = model.done {
+                doneStatus(done)
             } else if model.transcribing {
                 transcribingStatus
             } else {
@@ -504,6 +536,7 @@ private struct OverlayView: View {
         .hudSurface(RoundedRectangle(cornerRadius: Self.pillHeight / 2, style: .continuous))
         .animation(Self.morph, value: model.message)
         .animation(Self.morph, value: model.idle)
+        .animation(Self.morph, value: model.done)
         .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { model.pillFrame = $0 }
         // Drag it to the left or right edge of the screen. A few points of slack leave clicks to the buttons.
         .gesture(DragGesture(minimumDistance: 4, coordinateSpace: .global)
@@ -521,28 +554,13 @@ private struct OverlayView: View {
         }
     }
 
-    /// Between dictations: a small microphone pill. Clicking it starts dictating into the app in front.
-    private var idlePill: some View {
-        Button { controller.startRecording(from: .hotkey) } label: {
-            Image(systemName: "mic.fill")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(.primary.opacity(0.8))
-                .frame(width: Self.idleWidth, height: Self.idleHeight)
-                .contentShape(Capsule())
-        }
-        .buttonStyle(PillButtonStyle())
-        .help("Click to dictate, or press \(controller.hotkey.label). Drag to move; right-click for more.")
-        .accessibilityLabel("Start dictation")
-    }
-
     private var listeningControls: some View {
         HStack(spacing: 6) {
-            FinishButton { controller.stopRecording() }
+            FinishButton(history: model.levels) { controller.stopRecording() }
             Waveform(history: model.levels)
             Text(model.startedAt, style: .timer)
-                .font(.system(size: 12, weight: .medium).monospacedDigit())
-                // Not `.secondary`, which is too faint to read on the frosted surface.
-                .foregroundStyle(.primary.opacity(0.8))
+                .font(.system(size: 12, weight: .semibold, design: .rounded).monospacedDigit())
+                .foregroundStyle(.white.opacity(0.85))
                 .accessibilityLabel(Text("Recording time \(Text(model.startedAt, style: .timer))"))
                 // A new timer for each recording; one carried over ticks on the old one's schedule, up to a second late.
                 .id(model.startedAt)
@@ -555,18 +573,38 @@ private struct OverlayView: View {
 
     private var transcribingStatus: some View {
         HStack(spacing: 6) {
-            ProgressView()
-                .controlSize(.small)
-                .frame(width: Self.badgeSize, height: Self.badgeSize)
-                .background(.primary.opacity(0.07), in: Circle())
+            Spinner()
                 .frame(width: Self.pillHeight, height: Self.pillHeight)
             Text("Transcribing…")
-                .font(.system(size: 12, weight: .medium))
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.9))
             Spacer(minLength: 0)
             CancelButton { controller.cancel() }
         }
         .frame(width: Self.pillWidth, height: Self.pillHeight)
         .accessibilityElement(children: .contain)
+    }
+
+    /// The words are in: a green tick, and whether they were pasted or copied.
+    private func doneStatus(_ done: Completion) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "checkmark")
+                .font(.system(size: 10, weight: .heavy))
+                .foregroundStyle(.white)
+                .frame(width: Self.badgeSize, height: Self.badgeSize)
+                .background(Color(red: 0.20, green: 0.74, blue: 0.42), in: Circle())
+                .frame(width: Self.pillHeight, height: Self.pillHeight)
+                .transition(.scale(scale: 0.5).combined(with: .opacity))
+            Text(done.pasted ? "Pasted" : "Copied")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.white)
+            Text(done.words == 1 ? "1 word" : "\(done.words) words")
+                .font(.system(size: 12, weight: .medium).monospacedDigit())
+                .foregroundStyle(.white.opacity(0.6))
+            Spacer(minLength: 0)
+        }
+        .frame(width: Self.pillWidth, height: Self.pillHeight)
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -580,6 +618,7 @@ private struct NoticeView: View {
                 .accessibilityHidden(true)
             Text(notice.text)
                 .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(.white.opacity(0.95))
                 .lineLimit(4)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -593,7 +632,7 @@ private struct NoticeView: View {
     private var icon: some View {
         let image = Image(systemName: notice.symbol)
         switch notice.tone {
-        case .info: image.foregroundStyle(Theme.brand)
+        case .info: image.foregroundStyle(OverlayView.brandBright)
         case .waiting: image.foregroundStyle(.orange)
         case .warning: image.symbolRenderingMode(.multicolor)
         }
@@ -614,35 +653,112 @@ private struct HUDSurface<S: InsettableShape>: ViewModifier {
     func body(content: Content) -> some View {
         content
             .background {
-                shape.fill(.regularMaterial)
-                // A wash of the window colour keeps the surface neutral over colourful apps, so the words and the
-                // waveform stay easy to read.
-                shape.fill(Color(nsColor: .windowBackgroundColor).opacity(0.4))
+                // Near-black and almost opaque: the words and the waveform keep their contrast over any app,
+                // where a frosted material picked up the colours behind it.
+                shape.fill(.ultraThickMaterial)
+                shape.fill(Color(white: 0.09).opacity(0.9))
+                // A faint sheen along the top edge gives it a little depth.
+                shape.fill(LinearGradient(colors: [.white.opacity(0.09), .clear], startPoint: .top, endPoint: .center))
             }
-            .overlay(shape.strokeBorder(.primary.opacity(contrast == .increased ? 0.4 : 0.1)))
-            .shadow(color: .black.opacity(0.22), radius: 8, y: 3)
+            .overlay(shape.strokeBorder(.white.opacity(contrast == .increased ? 0.45 : 0.13), lineWidth: 1))
+            .shadow(color: .black.opacity(0.28), radius: 10, y: 4)
     }
 }
 
 /// The red recording badge. Clicking it finishes the dictation, as the shortcut does; on hover it shows a stop sign.
 private struct FinishButton: View {
+    @ObservedObject var history: LevelHistory
     let action: () -> Void
     @State private var hovering = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Button(action: action) {
-            Image(systemName: hovering ? "stop.fill" : "mic.fill")
-                .font(.system(size: hovering ? 8 : 10, weight: .bold))
-                .foregroundStyle(.white)
-                .contentTransition(.symbolEffect(.replace))
+            // A rounded stop square says what a click does: finish, and paste.
+            RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                .fill(.white)
+                .frame(width: 8, height: 8)
+                .scaleEffect(hovering ? 1.15 : 1)
                 .frame(width: OverlayView.badgeSize, height: OverlayView.badgeSize)
-                .background(Theme.recording, in: Circle())
+                .background {
+                    Circle()
+                        .fill(Self.disc)
+                        .overlay(Circle().fill(.white.opacity(hovering ? 0.15 : 0)))
+                        .overlay(Circle().strokeBorder(.white.opacity(0.25), lineWidth: 0.5))
+                }
+                // A violet glow that swells with your voice.
+                .background {
+                    Circle()
+                        .fill(Theme.brandTint.opacity(0.55))
+                        .scaleEffect(reduceMotion ? 1 : 1 + CGFloat(min(level, 1)) * 0.5)
+                        .blur(radius: 3.5)
+                        .animation(.easeOut(duration: 0.12), value: level)
+                }
                 .pillEnd()
         }
         .buttonStyle(PillButtonStyle())
         .onHover { hovering = $0 }
-        .help("Finish dictation")
+        .animation(Theme.Motion.quick, value: hovering)
+        .help("Finish and paste")
         .accessibilityLabel("Finish dictation")
+    }
+
+    private var level: Float { history.samples.last?.level ?? 0 }
+
+    /// The brand violet to blue, a touch brighter than the window's so it glows on the dark pill.
+    private static let disc = LinearGradient(colors: [Color(red: 0.55, green: 0.42, blue: 1.0), Color(red: 0.22, green: 0.55, blue: 1.0)],
+                                             startPoint: .topLeading, endPoint: .bottomTrailing)
+}
+
+/// A brand-coloured arc turning in a faint ring, in the badge's place while transcribing.
+private struct Spinner: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var turning = false
+
+    var body: some View {
+        ZStack {
+            Circle().stroke(.white.opacity(0.12), lineWidth: 2.5)
+            Circle()
+                .trim(from: 0, to: 0.3)
+                .stroke(OverlayView.brandBright, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                .rotationEffect(.degrees(turning ? 360 : 0))
+                .animation(reduceMotion ? nil : .linear(duration: 0.9).repeatForever(autoreverses: false), value: turning)
+        }
+        .frame(width: OverlayView.badgeSize - 4, height: OverlayView.badgeSize - 4)
+        .onAppear { turning = true }
+        .accessibilityLabel("Transcribing")
+    }
+}
+
+/// Between dictations: a small microphone pill. On hover it shows the shortcut; clicking it starts dictating into the
+/// app in front.
+private struct IdlePill: View {
+    @EnvironmentObject var controller: DictationController
+    @State private var hovering = false
+
+    var body: some View {
+        Button { controller.startRecording(from: .hotkey) } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "mic.fill")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(hovering ? AnyShapeStyle(OverlayView.brandBright) : AnyShapeStyle(.white.opacity(0.85)))
+                if hovering {
+                    Text(controller.hotkey.label)
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.white.opacity(0.85))
+                        .fixedSize()
+                        .transition(.opacity)
+                }
+            }
+            .padding(.horizontal, hovering ? 12 : 0)
+            .frame(minWidth: OverlayView.idleWidth, minHeight: OverlayView.idleHeight)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(PillButtonStyle())
+        .onHover { hovering = $0 }
+        .animation(OverlayView.morph, value: hovering)
+        .help("Click to dictate, or press \(controller.hotkey.label). Drag to move; right-click for more.")
+        .accessibilityLabel("Start dictation")
     }
 }
 
@@ -655,9 +771,9 @@ private struct CancelButton: View {
         Button(action: action) {
             Image(systemName: "xmark")
                 .font(.system(size: 9, weight: .bold))
-                .foregroundStyle(hovering ? .primary : .secondary)
+                .foregroundStyle(.white.opacity(hovering ? 1 : 0.7))
                 .frame(width: 20, height: 20)
-                .background(.primary.opacity(hovering ? 0.14 : 0.07), in: Circle())
+                .background(.white.opacity(hovering ? 0.2 : 0.1), in: Circle())
                 .pillEnd()
         }
         .buttonStyle(PillButtonStyle())
@@ -699,7 +815,7 @@ private struct Waveform: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        Theme.brand
+        OverlayView.brandBright
             .mask {
                 HStack(spacing: 2) {
                     ForEach(history.samples) { sample in

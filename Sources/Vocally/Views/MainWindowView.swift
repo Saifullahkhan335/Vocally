@@ -85,14 +85,13 @@ private struct SidebarStatus: View {
 struct DictateView: View {
     @EnvironmentObject var controller: DictationController
     @EnvironmentObject var history: HistoryStore
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage(MainWindowView.sectionKey) private var section: MainWindowView.Section = .dictate
 
     private var permissionsMissing: Bool { !controller.micGranted || !controller.accessibilityGranted }
 
     var body: some View {
         ScrollView {
-            VStack(spacing: Theme.Spacing.xl) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.xl) {
                 // What's blocking dictation comes first, above everything else.
                 if permissionsMissing {
                     Card(title: "Finish setting up", systemImage: "exclamationmark.shield") {
@@ -100,7 +99,17 @@ struct DictateView: View {
                     }
                 }
 
-                hero
+                DictateHero()
+
+                if let notice = controller.lastNotice, controller.phase != .recording {
+                    Label(notice, systemImage: "info.circle")
+                        .font(.callout)
+                        .padding(.horizontal, Theme.Spacing.lg)
+                        .padding(.vertical, Theme.Spacing.md)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Theme.cardFill, in: RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous).strokeBorder(Theme.cardBorder))
+                }
 
                 if history.items.isEmpty {
                     HowToCard()
@@ -120,39 +129,72 @@ struct DictateView: View {
                 }
             }
             .padding(Theme.Spacing.xl)
-            .frame(maxWidth: 600)
+            .frame(maxWidth: 720)
             .frame(maxWidth: .infinity)
         }
         .background(Color(nsColor: .windowBackgroundColor))
         .navigationTitle("Dictate")
     }
+}
 
-    private var hero: some View {
-        VStack(spacing: Theme.Spacing.sm) {
-            RecordButton()
-                .padding(Theme.Spacing.lg)
+/// The top of the Dictate page, on the brand colours: what Vocally is doing, how to start, and the start/stop button.
+/// While recording it turns red and shows the time, your voice and the words heard so far.
+private struct DictateHero: View {
+    @EnvironmentObject var controller: DictationController
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-            Text(headline)
-                .font(.title2.weight(.semibold))
-                .multilineTextAlignment(.center)
+    private var recording: Bool { controller.phase == .recording }
 
-            detail
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Theme.Radius.xl, style: .continuous)
+        VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
+            HStack(alignment: .center, spacing: Theme.Spacing.xl) {
+                VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+                    chip
+                    Text(headline)
+                        .font(.system(size: 26, weight: .bold, design: .rounded))
+                        .lineLimit(2)
+                    detail
+                        .font(.callout)
+                        .foregroundStyle(.white.opacity(0.9))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
 
-            if let notice = controller.lastNotice, controller.phase != .recording {
-                Label(notice, systemImage: "info.circle")
-                    .font(.callout)
-                    .padding(.horizontal, Theme.Spacing.md)
-                    .padding(.vertical, 6)
-                    .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous))
-                    .padding(.top, Theme.Spacing.xs)
+                RecordButton()
+                    .padding(.trailing, Theme.Spacing.sm)
+            }
+
+            if recording {
+                HeroLiveWords(live: controller.live)
+                    .transition(.opacity)
             }
         }
-        .frame(maxWidth: .infinity)
+        .foregroundStyle(.white)
+        .environment(\.colorScheme, .dark)
+        .padding(Theme.Spacing.xl)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(HeroBackground(recording: recording))
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(.white.opacity(0.14)))
+        .shadow(color: (recording ? Theme.recordingTint : Theme.brandTint).opacity(0.28), radius: 18, y: 8)
         .animation(reduceMotion ? nil : Theme.Motion.standard, value: controller.phase)
+    }
+
+    /// The state and the model in use, such as "● Ready · Base".
+    private var chip: some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(recording ? .white : controller.phase.tint)
+                .frame(width: 7, height: 7)
+            Text("\(controller.phase.shortLabel) · \(controller.model.name)")
+                .monospacedDigit()
+        }
+        .font(.caption.weight(.semibold))
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4)
+        .background(.white.opacity(0.18), in: Capsule())
+        .accessibilityElement(children: .combine)
     }
 
     private var headline: String {
@@ -171,12 +213,17 @@ struct DictateView: View {
         switch controller.phase {
         case .ready:
             if controller.micGranted {
-                ShortcutHint()
+                ShortcutHint(alignment: .leading)
             } else {
                 Text("Allow microphone access above, and you can start dictating.")
             }
         case .recording:
-            LiveCaption(live: controller.live, started: controller.recordingStarted)
+            HStack(spacing: Theme.Spacing.sm) {
+                ElapsedTime(since: controller.recordingStarted)
+                    .font(.system(.body, design: .rounded).weight(.semibold))
+                    .foregroundStyle(.white)
+                LiveWaveform(live: controller.live, tint: .white)
+            }
         case .transcribing:
             Text("Turning your words into text with \(controller.model.name), right here on your Mac.")
         case .loadingModel(let p):
@@ -187,7 +234,7 @@ struct DictateView: View {
                 Text("Preparing the model on your Mac. The first time can take a minute or two.")
             }
         case .failed(let message):
-            VStack(spacing: Theme.Spacing.md) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.md) {
                 Text(message)
                 Button("Retry Loading Model") { Task { await controller.loadModel() } }
             }
@@ -197,35 +244,41 @@ struct DictateView: View {
     }
 }
 
-/// While recording in the window: how long so far, the voice level, and the words heard, so you can see it's working.
-private struct LiveCaption: View {
-    @ObservedObject var live: LiveFeedback
-    let started: Date?
+/// The hero's surface: the brand gradient (red while recording), lit from the top right.
+private struct HeroBackground: View {
+    let recording: Bool
 
     var body: some View {
-        VStack(spacing: Theme.Spacing.md) {
-            HStack(spacing: Theme.Spacing.sm) {
-                Circle()
-                    .fill(Theme.recordingTint)
-                    .frame(width: 8, height: 8)
-                    .accessibilityHidden(true)
-                ElapsedTime(since: started)
-                    .font(.system(.body, design: .rounded).weight(.semibold))
-                    .foregroundStyle(.primary)
-                LiveWaveform(live: live)
-            }
-            Text(live.text.isEmpty ? "Speak naturally. Click the button again when you're done." : live.text)
-                .foregroundStyle(live.text.isEmpty ? .secondary : .primary)
-                .lineLimit(4)
-                .truncationMode(.head)
-                .lineSpacing(3)
-                .frame(maxWidth: 480)
-                .animation(nil, value: live.text)
+        ZStack {
+            Rectangle().fill(Theme.brand)
+            Rectangle().fill(Theme.recording).opacity(recording ? 1 : 0)
+            RadialGradient(colors: [.white.opacity(0.16), .clear], center: .topTrailing, startRadius: 0, endRadius: 300)
+            LinearGradient(colors: [.clear, .black.opacity(0.12)], startPoint: .top, endPoint: .bottom)
         }
+        .accessibilityHidden(true)
     }
 }
 
-/// Words, average speed and time saved over the last seven days, worked out from the history.
+/// The words heard so far, in a darker well inside the hero. Two lines are kept free so the hero doesn't jump as words arrive.
+private struct HeroLiveWords: View {
+    @ObservedObject var live: LiveFeedback
+
+    var body: some View {
+        Text(live.text.isEmpty ? "Speak naturally. Click stop when you're done." : live.text)
+            .font(.body)
+            .foregroundStyle(.white.opacity(live.text.isEmpty ? 0.75 : 1))
+            .lineLimit(4)
+            .truncationMode(.head)
+            .lineSpacing(3)
+            .frame(maxWidth: .infinity, minHeight: 40, alignment: .topLeading)
+            .padding(Theme.Spacing.md)
+            .background(.black.opacity(0.16), in: RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous))
+            .animation(nil, value: live.text)
+            .accessibilityLabel(live.text.isEmpty ? "Listening" : live.text)
+    }
+}
+
+/// Words, average speed and time saved over the last seven days, worked out from the history, in one strip.
 private struct WeekStats: View {
     let items: [Transcript]
 
@@ -239,17 +292,58 @@ private struct WeekStats: View {
         let spoken = week.reduce(0) { $0 + $1.duration }
         let timed = items.filter { $0.duration >= 1 }
         let speed = timed.isEmpty ? 0 : Double(timed.reduce(0) { $0 + Self.words(in: $1.text) }) / (timed.reduce(0) { $0 + $1.duration } / 60)
-        let saved = max(0, Double(words) / Self.typingWPM * 60 - spoken)
+        let saved = Self.duration(max(0, Double(words) / Self.typingWPM * 60 - spoken))
+        let shape = RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous)
 
-        HStack(spacing: Theme.Spacing.md) {
-            StatTile(value: words.formatted(), label: words == 1 ? "word this week" : "words this week",
-                     systemImage: "text.word.spacing")
-            StatTile(value: speed > 0 ? "\(Int(speed.rounded())) wpm" : "–", label: "average speed",
-                     systemImage: "speedometer",
-                     help: "Words per minute while you speak, over all your dictations.")
-            StatTile(value: Self.duration(saved), label: "saved this week",
-                     systemImage: "hourglass",
-                     help: "Compared with typing the same words at \(Int(Self.typingWPM)) words per minute.")
+        HStack(spacing: 0) {
+            Stat(label: "This week", symbol: "text.word.spacing",
+                 value: words.formatted(), unit: words == 1 ? "word" : "words")
+            Divider().padding(.vertical, Theme.Spacing.lg)
+            Stat(label: "Average speed", symbol: "speedometer",
+                 value: speed > 0 ? "\(Int(speed.rounded()))" : "–", unit: "wpm",
+                 help: "Words per minute while you speak, over all your dictations.")
+            Divider().padding(.vertical, Theme.Spacing.lg)
+            Stat(label: "Time saved", symbol: "hourglass",
+                 value: saved.value, unit: saved.unit,
+                 help: "This week, compared with typing the same words at \(Int(Self.typingWPM)) words per minute.")
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .background(Theme.cardFill, in: shape)
+        .overlay(shape.strokeBorder(Theme.cardBorder))
+    }
+
+    private struct Stat: View {
+        let label: String
+        let symbol: String
+        let value: String
+        let unit: String
+        var help: String?
+
+        var body: some View {
+            VStack(alignment: .leading, spacing: 6) {
+                Label {
+                    Text(label)
+                } icon: {
+                    Image(systemName: symbol).foregroundStyle(Theme.brand)
+                }
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Text(value)
+                        .font(.system(size: 28, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                    Text(unit)
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+            }
+            .padding(Theme.Spacing.lg)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .help(help ?? "")
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(label): \(value) \(unit)")
         }
     }
 
@@ -257,10 +351,10 @@ private struct WeekStats: View {
         text.split(whereSeparator: \.isWhitespace).count
     }
 
-    private static func duration(_ seconds: Double) -> String {
-        if seconds < 60 { return "\(Int(seconds)) s" }
-        if seconds < 3600 { return "\(Int(seconds / 60)) min" }
-        return Duration.seconds(seconds).formatted(.units(allowed: [.hours, .minutes], width: .abbreviated))
+    private static func duration(_ seconds: Double) -> (value: String, unit: String) {
+        if seconds < 60 { return ("\(Int(seconds))", "sec") }
+        if seconds < 3600 { return ("\(Int(seconds / 60))", "min") }
+        return ((seconds / 3600).formatted(.number.precision(.fractionLength(0...1))), "hr")
     }
 }
 
@@ -297,13 +391,14 @@ private struct HowToCard: View {
     }
 }
 
-/// The big start/stop button. While recording, a halo follows your voice; while a model downloads, a ring fills up.
+/// The start/stop button: a white disc on the hero. While recording, a halo follows your voice; while a model
+/// downloads, a ring fills up.
 private struct RecordButton: View {
     @EnvironmentObject var controller: DictationController
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovering = false
 
-    private let size: CGFloat = 112
+    private let size: CGFloat = 72
     private var recording: Bool { controller.phase == .recording }
     private var busy: Bool { controller.phase.isBusy }
 
@@ -312,16 +407,14 @@ private struct RecordButton: View {
             controller.toggleRecording(from: .window)
         } label: {
             ZStack {
-                if recording {
-                    VoiceHalo(live: controller.live)
-                }
                 Circle()
-                    .fill(recording ? Theme.recording : Theme.brand)
-                    .overlay(Circle().fill(.white.opacity(hovering && !busy ? 0.12 : 0)))
-                    .shadow(color: (recording ? Theme.recordingTint : Theme.brandTint).opacity(busy ? 0 : 0.3), radius: 12, y: 5)
+                    .fill(.white)
+                    .overlay(Circle().fill(.black.opacity(hovering && !busy ? 0.06 : 0)))
+                    .shadow(color: .black.opacity(0.2), radius: 8, y: 4)
                 glyph
             }
             .frame(width: size, height: size)
+            .background { rings }
             .overlay { progressRing }
             .contentShape(Circle())
         }
@@ -335,8 +428,8 @@ private struct RecordButton: View {
 
     private var glyph: some View {
         Image(systemName: symbol)
-            .font(.system(size: 40, weight: .semibold))
-            .foregroundStyle(.white)
+            .font(.system(size: 28, weight: .semibold))
+            .foregroundStyle(recording ? Theme.recording : Theme.brand)
             .contentTransition(.symbolEffect(.replace))
             // While downloading, the ring shows progress, so the arrow stays still.
             .symbolEffect(.variableColor.iterative, isActive: busy && symbol != "arrow.down" && !reduceMotion)
@@ -352,18 +445,28 @@ private struct RecordButton: View {
         }
     }
 
+    /// Two faint rings around the disc, and the voice halo while recording.
+    private var rings: some View {
+        ZStack {
+            if recording { VoiceHalo(live: controller.live) }
+            Circle().strokeBorder(.white.opacity(0.2)).padding(-11)
+            Circle().strokeBorder(.white.opacity(0.1)).padding(-23)
+        }
+        .accessibilityHidden(true)
+    }
+
     @ViewBuilder
     private var progressRing: some View {
         if case .loadingModel(let p) = controller.phase, p > 0, p < 1 {
             ZStack {
-                Circle().stroke(.quaternary, lineWidth: 4)
+                Circle().stroke(.white.opacity(0.25), lineWidth: 4)
                 Circle()
                     .trim(from: 0, to: p)
-                    .stroke(Theme.brand, style: StrokeStyle(lineWidth: 4, lineCap: .round))
+                    .stroke(.white, style: StrokeStyle(lineWidth: 4, lineCap: .round))
                     .rotationEffect(.degrees(-90))
                     .animation(Theme.Motion.standard, value: p)
             }
-            .padding(-10)
+            .padding(-9)
             .accessibilityHidden(true)
         }
     }
@@ -377,8 +480,8 @@ private struct VoiceHalo: View {
 
     var body: some View {
         Circle()
-            .fill(Theme.recordingTint.opacity(0.18))
-            .scaleEffect(reduceMotion ? 1.18 : 1.08 + CGFloat(min(live.level, 1)) * 0.3)
+            .fill(.white.opacity(0.22))
+            .scaleEffect(reduceMotion ? 1.2 : 1.1 + CGFloat(min(live.level, 1)) * 0.35)
             .animation(.easeOut(duration: 0.1), value: live.level)
     }
 }
@@ -417,6 +520,8 @@ struct ShortcutHint: View {
     @EnvironmentObject var controller: DictationController
     /// Always put the Fn shortcut on its own line, for narrow places like the menu bar panel.
     var stacked = false
+    /// How the two lines line up when it wraps.
+    var alignment: HorizontalAlignment = .center
 
     var body: some View {
         Group {
@@ -437,7 +542,7 @@ struct ShortcutHint: View {
     }
 
     private var twoLines: some View {
-        VStack(spacing: 6) {
+        VStack(alignment: alignment, spacing: 6) {
             HStack(spacing: 5) { hotkey(comma: false) }
             if controller.doubleTapFn {
                 HStack(spacing: 5) { fn }

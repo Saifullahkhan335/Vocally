@@ -491,7 +491,7 @@ final class DictationController: ObservableObject {
                 }
                 guard !Task.isCancelled else { return }
                 log.notice("\(duration, format: .fixed(precision: 1)) s dictation ready \(Date().timeIntervalSince(stopped), format: .fixed(precision: 2)) s after stopping")
-                overlay.hide()
+                // `deliver` ends the pill: with a tick, or with a message when something went wrong.
                 phase = .ready
                 deliver(text, duration: duration)
             } catch {
@@ -511,6 +511,7 @@ final class DictationController: ObservableObject {
             notify("No speech detected.", flash: true, symbol: "waveform.slash")
             return
         }
+        let words = text.split(whereSeparator: \.isWhitespace).count
         lastText = text
         history.add(Transcript(id: UUID(), text: text, date: Date(), duration: duration, modelID: modelID))
 
@@ -526,13 +527,16 @@ final class DictationController: ObservableObject {
                 self?.notify("Copied to clipboard — press ⌘V. Couldn't switch back to \(name).", flash: true)
             }
             log.notice("Paste into \(bundleID, privacy: .public)\(switchedBack ? " after switching back" : "", privacy: .public): \(pasted ? "sending ⌘V" : "blocked, no Accessibility access", privacy: .public)")
-            if !pasted {
+            if pasted {
+                overlay.finish(words: words, pasted: true)
+            } else {
                 accessibilityGranted = false
                 notify("Copied to clipboard — press ⌘V. Turn on Vocally in Accessibility settings to paste automatically.", flash: true)
                 if !promptedForAccessibility { requestAccessibility() }
             }
         } else {
             TextInserter.copy(text)
+            overlay.finish(words: words, pasted: false)
             notify("Copied to clipboard.")
         }
     }
@@ -541,7 +545,10 @@ final class DictationController: ObservableObject {
     /// usually started while another app is in front. `symbol` overrides the pill's icon for the message.
     private func notify(_ message: String, flash: Bool = false, symbol: String? = nil) {
         lastNotice = message
-        if flash, showOverlay { overlay.flash(message, symbol: symbol) }
+        if flash {
+            // With the pill turned off mid-dictation, it still has to go away.
+            if showOverlay { overlay.flash(message, symbol: symbol) } else { overlay.hide() }
+        }
     }
 
     private func fail(_ message: String) {

@@ -252,13 +252,14 @@ private struct HeardWords: View {
 /// The last few seconds of input level as bars, newest on the right.
 struct LiveWaveform: View {
     @ObservedObject var live: LiveFeedback
+    var tint: Color = Theme.recordingTint
     @State private var samples = Array(repeating: Float(0), count: 30)
 
     var body: some View {
         HStack(spacing: 2) {
             ForEach(samples.indices, id: \.self) { i in
                 Capsule()
-                    .fill(Theme.recordingTint.opacity(0.35 + 0.65 * Double(i) / Double(samples.count - 1)))
+                    .fill(tint.opacity(0.35 + 0.65 * Double(i) / Double(samples.count - 1)))
                     .frame(width: 2.5, height: 3 + 19 * CGFloat(min(1, samples[i] * 1.5)))
             }
         }

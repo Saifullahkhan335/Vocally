@@ -12,9 +12,10 @@ enum Theme {
     static let brandTint = Color(red: 0.40, green: 0.30, blue: 0.98)
     static let recordingTint = Color(red: 0.90, green: 0.20, blue: 0.27)
 
-    /// Card surface: white on the light window background, a faint lift on the dark one.
-    static let cardFill = adaptive(light: .white, dark: .white.withAlphaComponent(0.06))
-    static let cardBorder = adaptive(light: .black.withAlphaComponent(0.09), dark: .white.withAlphaComponent(0.10))
+    /// Card surface, matching the grouped sections of Settings and Models so every page reads as one app:
+    /// a faint grey on the light window background, a faint lift on the dark one.
+    static let cardFill = adaptive(light: .black.withAlphaComponent(0.035), dark: .white.withAlphaComponent(0.05))
+    static let cardBorder = adaptive(light: .black.withAlphaComponent(0.06), dark: .white.withAlphaComponent(0.08))
     static let keyFill = adaptive(light: .white, dark: .white.withAlphaComponent(0.14))
 
     enum Spacing {
@@ -30,6 +31,8 @@ enum Theme {
         static let sm: CGFloat = 5
         static let md: CGFloat = 9
         static let lg: CGFloat = 14
+        /// Large brand surfaces, such as the Dictate page's hero.
+        static let xl: CGFloat = 20
     }
 
     enum Motion {
@@ -168,41 +171,6 @@ struct Module<Content: View>: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(tint.map { AnyShapeStyle($0.opacity(0.12)) } ?? AnyShapeStyle(.primary.opacity(0.05)), in: shape)
             .overlay(shape.strokeBorder(tint.map { AnyShapeStyle($0.opacity(0.3)) } ?? AnyShapeStyle(.primary.opacity(0.08))))
-    }
-}
-
-/// One figure with a label underneath, such as "1,240 / words this week".
-struct StatTile: View {
-    let value: String
-    let label: String
-    let systemImage: String
-    var help: String?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(value)
-                .font(.system(.title2, design: .rounded).weight(.semibold))
-                .monospacedDigit()
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
-            HStack(spacing: 5) {
-                Image(systemName: systemImage)
-                    .foregroundStyle(Theme.brand)
-                    .frame(width: 14)
-                    .accessibilityHidden(true)
-                Text(label)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-            .font(.caption)
-        }
-        .padding(Theme.Spacing.md)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.cardFill, in: RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous).strokeBorder(Theme.cardBorder))
-        .help(help ?? "")
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(label): \(value)")
     }
 }
 
