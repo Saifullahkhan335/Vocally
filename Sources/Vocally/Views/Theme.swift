@@ -119,20 +119,30 @@ struct AppGlyph: View {
 struct Card<Content: View>: View {
     var title: String?
     var systemImage: String?
+    /// A link at the trailing end of the heading, such as "Show All".
+    var action: (title: String, perform: () -> Void)?
     @ViewBuilder var content: Content
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.md) {
             if let title {
-                HStack(spacing: 6) {
-                    if let systemImage {
-                        Image(systemName: systemImage).accessibilityHidden(true)
+                HStack(alignment: .firstTextBaseline) {
+                    HStack(spacing: 6) {
+                        if let systemImage {
+                            Image(systemName: systemImage).accessibilityHidden(true)
+                        }
+                        Text(title)
                     }
-                    Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .accessibilityAddTraits(.isHeader)
+                    Spacer(minLength: Theme.Spacing.sm)
+                    if let action {
+                        Button(action.title, action: action.perform)
+                            .buttonStyle(.link)
+                            .font(.subheadline)
+                    }
                 }
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .accessibilityAddTraits(.isHeader)
             }
             content
         }
@@ -158,6 +168,41 @@ struct Module<Content: View>: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(tint.map { AnyShapeStyle($0.opacity(0.12)) } ?? AnyShapeStyle(.primary.opacity(0.05)), in: shape)
             .overlay(shape.strokeBorder(tint.map { AnyShapeStyle($0.opacity(0.3)) } ?? AnyShapeStyle(.primary.opacity(0.08))))
+    }
+}
+
+/// One figure with a label underneath, such as "1,240 / words this week".
+struct StatTile: View {
+    let value: String
+    let label: String
+    let systemImage: String
+    var help: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(value)
+                .font(.system(.title2, design: .rounded).weight(.semibold))
+                .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+            HStack(spacing: 5) {
+                Image(systemName: systemImage)
+                    .foregroundStyle(Theme.brand)
+                    .frame(width: 14)
+                    .accessibilityHidden(true)
+                Text(label)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .font(.caption)
+        }
+        .padding(Theme.Spacing.md)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.cardFill, in: RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous).strokeBorder(Theme.cardBorder))
+        .help(help ?? "")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(label): \(value)")
     }
 }
 

@@ -19,8 +19,7 @@ struct MenuBarView: View {
                 StatusBadge(phase: controller.phase)
             }
 
-            DictationModule()
-
+            // Missing access stops dictation working, so it comes before the start button.
             if !controller.micGranted || !controller.accessibilityGranted {
                 Module(tint: .orange) {
                     Label("Finish setting up", systemImage: "exclamationmark.shield")
@@ -29,7 +28,11 @@ struct MenuBarView: View {
                 }
             }
 
+            DictationModule()
+
             QuickSettings(manageModels: { openMainWindow(at: .models) })
+
+            QuickToggles()
 
             RecentDictations(showAll: { openMainWindow(at: .history) })
 
@@ -41,6 +44,8 @@ struct MenuBarView: View {
                 } label: {
                     Label("Open Vocally", systemImage: "macwindow")
                 }
+                .keyboardShortcut("o")
+                .help("Open the Vocally window (⌘O)")
                 Spacer()
                 Button {
                     openSettings()
@@ -48,13 +53,15 @@ struct MenuBarView: View {
                 } label: {
                     Label("Settings", systemImage: "gearshape").labelStyle(.iconOnly)
                 }
-                .help("Settings")
+                .keyboardShortcut(",")
+                .help("Settings (⌘,)")
                 Button {
                     NSApp.terminate(nil)
                 } label: {
                     Label("Quit Vocally", systemImage: "power").labelStyle(.iconOnly)
                 }
-                .help("Quit Vocally")
+                .keyboardShortcut("q")
+                .help("Quit Vocally (⌘Q)")
             }
             .buttonStyle(SubtleButtonStyle())
         }
@@ -215,7 +222,7 @@ private struct RecordingModule: View {
 }
 
 /// Minutes and seconds since a moment, ticking once a second.
-private struct ElapsedTime: View {
+struct ElapsedTime: View {
     let since: Date?
 
     var body: some View {
@@ -243,7 +250,7 @@ private struct HeardWords: View {
 }
 
 /// The last few seconds of input level as bars, newest on the right.
-private struct LiveWaveform: View {
+struct LiveWaveform: View {
     @ObservedObject var live: LiveFeedback
     @State private var samples = Array(repeating: Float(0), count: 30)
 
@@ -350,6 +357,70 @@ private struct QuickMenu<Items: View>: View {
     }
 }
 
+/// One-click switches for the settings people change most, like Control Center's buttons.
+private struct QuickToggles: View {
+    @EnvironmentObject var controller: DictationController
+
+    var body: some View {
+        HStack(spacing: Theme.Spacing.sm) {
+            Toggle("Auto-paste", systemImage: "doc.on.clipboard", isOn: $controller.autoPaste)
+                .help("Paste into the active app when you stop. When off, your words are only copied.")
+            Toggle("Sounds", systemImage: "speaker.wave.2.fill", isOn: $controller.playSounds)
+                .help("Play a sound when dictation starts and stops")
+            Toggle("Pause media", systemImage: "pause.fill", isOn: $controller.pauseMedia)
+                .help("Pause music and videos while you speak")
+        }
+        .toggleStyle(QuickToggleStyle())
+    }
+}
+
+/// A small tile with a round icon that fills with the brand colour when on. The words say what it does and
+/// "On"/"Off" is read out, so the state never depends on the colour alone.
+private struct QuickToggleStyle: ToggleStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        QuickToggle(configuration: configuration)
+    }
+
+    private struct QuickToggle: View {
+        let configuration: Configuration
+        @State private var hovering = false
+
+        var body: some View {
+            Button {
+                configuration.isOn.toggle()
+            } label: {
+                VStack(spacing: 5) {
+                    configuration.label
+                        .labelStyle(.iconOnly)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(configuration.isOn ? AnyShapeStyle(.white) : AnyShapeStyle(.secondary))
+                        .frame(width: 28, height: 28)
+                        .background(configuration.isOn ? AnyShapeStyle(Theme.brand) : AnyShapeStyle(.primary.opacity(0.08)),
+                                    in: Circle())
+                    configuration.label
+                        .labelStyle(.titleOnly)
+                        .font(.caption)
+                        .foregroundStyle(configuration.isOn ? .primary : .secondary)
+                        .lineLimit(1)
+                }
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity)
+                .background(.primary.opacity(hovering ? 0.09 : 0.05),
+                            in: RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous).strokeBorder(.primary.opacity(0.08)))
+                .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous))
+            }
+            .buttonStyle(PressDimButtonStyle())
+            .onHover { hovering = $0 }
+            .animation(Theme.Motion.quick, value: hovering)
+            .animation(Theme.Motion.quick, value: configuration.isOn)
+            .accessibilityRepresentation {
+                Toggle(isOn: configuration.$isOn) { configuration.label }
+            }
+        }
+    }
+}
+
 // MARK: - Recent
 
 /// The last few dictations; clicking one copies it.
@@ -403,7 +474,7 @@ private struct RecentDictations: View {
     }
 }
 
-private struct RecentRow: View {
+struct RecentRow: View {
     let item: Transcript
     @State private var hovering = false
     @State private var copiedAt: Date?
@@ -464,7 +535,7 @@ private struct RecentRow: View {
 }
 
 /// Dims a little while pressed, for rows whose highlight is drawn by the row itself.
-private struct PressDimButtonStyle: ButtonStyle {
+struct PressDimButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .opacity(configuration.isPressed ? 0.7 : 1)

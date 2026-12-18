@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct MainWindowView: View {
     enum Section: String, CaseIterable, Identifiable {
@@ -83,68 +84,43 @@ private struct SidebarStatus: View {
 
 struct DictateView: View {
     @EnvironmentObject var controller: DictationController
+    @EnvironmentObject var history: HistoryStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage(MainWindowView.sectionKey) private var section: MainWindowView.Section = .dictate
 
     private var permissionsMissing: Bool { !controller.micGranted || !controller.accessibilityGranted }
 
     var body: some View {
         ScrollView {
             VStack(spacing: Theme.Spacing.xl) {
-                hero
-
+                // What's blocking dictation comes first, above everything else.
                 if permissionsMissing {
                     Card(title: "Finish setting up", systemImage: "exclamationmark.shield") {
                         PermissionsList(compact: false)
                     }
                 }
 
-                if !controller.lastText.isEmpty {
-                    Card(title: "Latest dictation", systemImage: "text.quote") {
-                        Text(controller.lastText)
-                            .textSelection(.enabled)
-                            .lineSpacing(3)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        HStack {
-                            Spacer()
-                            CopyButton(text: controller.lastText).controlSize(.small)
-                        }
-                    }
-                }
+                hero
 
-                Card(title: "How to dictate", systemImage: "lightbulb") {
-                    VStack(alignment: .leading, spacing: Theme.Spacing.md) {
-                        Step(number: 1) { Text("Click into any text field, in any app.") }
-                        Step(number: 2) {
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack(spacing: 5) {
-                                    Text(controller.mode == .holdToTalk ? "Hold" : "Press")
-                                    ShortcutKeys(label: controller.hotkey.label)
-                                    Text(controller.mode == .holdToTalk ? "and speak, then let go." : "and speak, then press it again.")
-                                }
-                                if controller.doubleTapFn {
-                                    HStack(spacing: 5) {
-                                        Text("Or double-press")
-                                        FnKey()
-                                        Text("to start, and again to stop.")
-                                    }
-                                    .foregroundStyle(.secondary)
-                                }
+                if history.items.isEmpty {
+                    HowToCard()
+                } else {
+                    WeekStats(items: history.items)
+
+                    Card(title: "Recent", systemImage: "clock.arrow.circlepath",
+                         action: ("Show All", { section = .history })) {
+                        VStack(spacing: 0) {
+                            ForEach(Array(history.items.prefix(3).enumerated()), id: \.element.id) { index, item in
+                                if index > 0 { Divider().padding(.horizontal, 9) }
+                                RecentRow(item: item)
                             }
                         }
-                        Step(number: 3) {
-                            Text("Vocally transcribes on your Mac and pastes the text for you. Your audio never leaves your Mac.")
-                        }
+                        .padding(-9)
                     }
-                }
-
-                if !permissionsMissing {
-                    Label("Microphone and Accessibility access are on.", systemImage: "checkmark.shield")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                 }
             }
             .padding(Theme.Spacing.xl)
-            .frame(maxWidth: 580)
+            .frame(maxWidth: 600)
             .frame(maxWidth: .infinity)
         }
         .background(Color(nsColor: .windowBackgroundColor))
@@ -154,7 +130,7 @@ struct DictateView: View {
     private var hero: some View {
         VStack(spacing: Theme.Spacing.sm) {
             RecordButton()
-                .padding(Theme.Spacing.xl)
+                .padding(Theme.Spacing.lg)
 
             Text(headline)
                 .font(.title2.weight(.semibold))
@@ -166,7 +142,7 @@ struct DictateView: View {
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
 
-            if let notice = controller.lastNotice {
+            if let notice = controller.lastNotice, controller.phase != .recording {
                 Label(notice, systemImage: "info.circle")
                     .font(.callout)
                     .padding(.horizontal, Theme.Spacing.md)
@@ -183,7 +159,7 @@ struct DictateView: View {
         switch controller.phase {
         case .idle: "Starting…"
         case .loadingModel(let p): p > 0 && p < 1 ? "Downloading \(controller.model.name)…" : "Loading \(controller.model.name)…"
-        case .ready: "Ready to dictate"
+        case .ready: controller.micGranted ? "Ready to dictate" : "Almost ready"
         case .recording: "Listening…"
         case .transcribing: "Transcribing…"
         case .failed: "Something went wrong"
@@ -194,9 +170,13 @@ struct DictateView: View {
     private var detail: some View {
         switch controller.phase {
         case .ready:
-            ShortcutHint()
+            if controller.micGranted {
+                ShortcutHint()
+            } else {
+                Text("Allow microphone access above, and you can start dictating.")
+            }
         case .recording:
-            Text("Speak naturally. Click the button again when you're done.")
+            LiveCaption(live: controller.live, started: controller.recordingStarted)
         case .transcribing:
             Text("Turning your words into text with \(controller.model.name), right here on your Mac.")
         case .loadingModel(let p):
@@ -213,6 +193,106 @@ struct DictateView: View {
             }
         case .idle:
             EmptyView()
+        }
+    }
+}
+
+/// While recording in the window: how long so far, the voice level, and the words heard, so you can see it's working.
+private struct LiveCaption: View {
+    @ObservedObject var live: LiveFeedback
+    let started: Date?
+
+    var body: some View {
+        VStack(spacing: Theme.Spacing.md) {
+            HStack(spacing: Theme.Spacing.sm) {
+                Circle()
+                    .fill(Theme.recordingTint)
+                    .frame(width: 8, height: 8)
+                    .accessibilityHidden(true)
+                ElapsedTime(since: started)
+                    .font(.system(.body, design: .rounded).weight(.semibold))
+                    .foregroundStyle(.primary)
+                LiveWaveform(live: live)
+            }
+            Text(live.text.isEmpty ? "Speak naturally. Click the button again when you're done." : live.text)
+                .foregroundStyle(live.text.isEmpty ? .secondary : .primary)
+                .lineLimit(4)
+                .truncationMode(.head)
+                .lineSpacing(3)
+                .frame(maxWidth: 480)
+                .animation(nil, value: live.text)
+        }
+    }
+}
+
+/// Words, average speed and time saved over the last seven days, worked out from the history.
+private struct WeekStats: View {
+    let items: [Transcript]
+
+    /// A typical typing speed, to compare dictating with.
+    private static let typingWPM = 40.0
+
+    var body: some View {
+        let weekAgo = Calendar.current.date(byAdding: .day, value: -7, to: .now) ?? .distantPast
+        let week = items.filter { $0.date >= weekAgo }
+        let words = week.reduce(0) { $0 + Self.words(in: $1.text) }
+        let spoken = week.reduce(0) { $0 + $1.duration }
+        let timed = items.filter { $0.duration >= 1 }
+        let speed = timed.isEmpty ? 0 : Double(timed.reduce(0) { $0 + Self.words(in: $1.text) }) / (timed.reduce(0) { $0 + $1.duration } / 60)
+        let saved = max(0, Double(words) / Self.typingWPM * 60 - spoken)
+
+        HStack(spacing: Theme.Spacing.md) {
+            StatTile(value: words.formatted(), label: words == 1 ? "word this week" : "words this week",
+                     systemImage: "text.word.spacing")
+            StatTile(value: speed > 0 ? "\(Int(speed.rounded())) wpm" : "–", label: "average speed",
+                     systemImage: "speedometer",
+                     help: "Words per minute while you speak, over all your dictations.")
+            StatTile(value: Self.duration(saved), label: "saved this week",
+                     systemImage: "hourglass",
+                     help: "Compared with typing the same words at \(Int(Self.typingWPM)) words per minute.")
+        }
+    }
+
+    private static func words(in text: String) -> Int {
+        text.split(whereSeparator: \.isWhitespace).count
+    }
+
+    private static func duration(_ seconds: Double) -> String {
+        if seconds < 60 { return "\(Int(seconds)) s" }
+        if seconds < 3600 { return "\(Int(seconds / 60)) min" }
+        return Duration.seconds(seconds).formatted(.units(allowed: [.hours, .minutes], width: .abbreviated))
+    }
+}
+
+/// The three steps, shown until the first dictation.
+private struct HowToCard: View {
+    @EnvironmentObject var controller: DictationController
+
+    var body: some View {
+        Card(title: "How to dictate", systemImage: "lightbulb") {
+            VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+                Step(number: 1) { Text("Click into any text field, in any app.") }
+                Step(number: 2) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 5) {
+                            Text(controller.mode == .holdToTalk ? "Hold" : "Press")
+                            ShortcutKeys(label: controller.hotkey.label)
+                            Text(controller.mode == .holdToTalk ? "and speak, then let go." : "and speak, then press it again.")
+                        }
+                        if controller.doubleTapFn {
+                            HStack(spacing: 5) {
+                                Text("Or double-press")
+                                FnKey()
+                                Text("to start, and again to stop.")
+                            }
+                            .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                Step(number: 3) {
+                    Text("Vocally transcribes on your Mac and pastes the text for you. Your audio never leaves your Mac.")
+                }
+            }
         }
     }
 }
@@ -465,7 +545,9 @@ struct HistoryView: View {
                 List(selection: $selection) {
                     ForEach(days, id: \.day) { group in
                         SwiftUI.Section(Self.title(for: group.day)) {
-                            ForEach(group.items) { HistoryRow(item: $0) }
+                            ForEach(group.items) { item in
+                                HistoryRow(item: item, expanded: selection.contains(item.id), highlight: search)
+                            }
                         }
                     }
                 }
@@ -483,8 +565,14 @@ struct HistoryView: View {
         }
         .searchable(text: $search, prompt: "Search dictations")
         .navigationTitle("History")
-        .navigationSubtitle(history.items.isEmpty ? "" : history.items.count == 1 ? "1 dictation" : "\(history.items.count) dictations")
+        .navigationSubtitle(subtitle)
         .toolbar {
+            Button {
+                export(selection.isEmpty ? filtered : filtered.filter { selection.contains($0.id) })
+            } label: { Label("Export", systemImage: "square.and.arrow.up") }
+            .help(selection.isEmpty ? "Save these dictations as a text file" : "Save the selected dictations as a text file")
+            .disabled(filtered.isEmpty)
+
             Button {
                 copy(selection)
             } label: { Label("Copy", systemImage: "doc.on.doc") }
@@ -505,6 +593,25 @@ struct HistoryView: View {
         } message: {
             Text("This can't be undone.")
         }
+    }
+
+    private var subtitle: String {
+        guard !history.items.isEmpty else { return "" }
+        let count = history.items.count
+        let words = history.items.reduce(0) { $0 + $1.text.split(whereSeparator: \.isWhitespace).count }
+        return (count == 1 ? "1 dictation" : "\(count.formatted()) dictations") + " · " + (words == 1 ? "1 word" : "\(words.formatted()) words")
+    }
+
+    /// Saves dictations as plain text, oldest first, each under its date and time.
+    private func export(_ items: [Transcript]) {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.plainText]
+        panel.nameFieldStringValue = "Vocally Dictations.txt"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let text = items.reversed().map { item in
+            item.date.formatted(date: .abbreviated, time: .shortened) + "\n" + item.text
+        }.joined(separator: "\n\n") + "\n"
+        try? text.write(to: url, atomically: true, encoding: .utf8)
     }
 
     private func copy(_ ids: Set<UUID>) {
@@ -528,12 +635,19 @@ struct HistoryView: View {
 
 private struct HistoryRow: View {
     let item: Transcript
+    /// Selected, the whole text shows instead of the first three lines.
+    var expanded = false
+    /// The search, marked in the text like Find does.
+    var highlight = ""
     @State private var hovering = false
 
     var body: some View {
         HStack(alignment: .top, spacing: Theme.Spacing.md) {
             VStack(alignment: .leading, spacing: 4) {
-                Text(item.text).lineLimit(3)
+                Text(highlighted)
+                    .lineLimit(expanded ? nil : 3)
+                    .lineSpacing(2)
+                    .textSelection(.enabled)
                 Text(details)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -544,11 +658,24 @@ private struct HistoryRow: View {
                 .labelStyle(.iconOnly)
                 .buttonStyle(.borderless)
                 .foregroundStyle(.secondary)
-                .opacity(hovering ? 1 : 0)
+                .opacity(hovering || expanded ? 1 : 0)
         }
         .padding(.vertical, 5)
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
+    }
+
+    private var highlighted: AttributedString {
+        var text = AttributedString(item.text)
+        let query = highlight.trimmingCharacters(in: .whitespaces)
+        guard !query.isEmpty else { return text }
+        var searchRange = text.startIndex..<text.endIndex
+        while let found = text[searchRange].range(of: query, options: [.caseInsensitive, .diacriticInsensitive]) {
+            text[found].backgroundColor = Color(nsColor: .findHighlightColor)
+            text[found].foregroundColor = .black
+            searchRange = found.upperBound..<text.endIndex
+        }
+        return text
     }
 
     private var details: String {
@@ -611,10 +738,21 @@ private struct ModelRow: View {
 
     var body: some View {
         HStack(spacing: Theme.Spacing.md) {
-            Image(systemName: inUse ? "checkmark.circle.fill" : "circle")
-                .font(.title3)
-                .foregroundStyle(inUse ? AnyShapeStyle(Theme.brand) : AnyShapeStyle(.tertiary))
-                .accessibilityHidden(true)
+            // A radio button: a downloaded model can be picked right here; others first need the Download button.
+            Button {
+                if !inUse { controller.modelID = model.id }
+            } label: {
+                Image(systemName: inUse ? "checkmark.circle.fill" : downloaded ? "circle" : "circle.dashed")
+                    .font(.title3)
+                    .foregroundStyle(inUse ? AnyShapeStyle(Theme.brand) : downloaded ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tertiary))
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            // The one in use stays at full colour; it just has nothing to do.
+            .disabled(!inUse && (!downloaded || locked))
+            .help(inUse ? "\(model.name) is in use" : downloaded ? "Use \(model.name)" : "Download \(model.name) first")
+            .accessibilityLabel(inUse ? "\(model.name), in use" : "Use \(model.name)")
 
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
@@ -626,6 +764,13 @@ private struct ModelRow: View {
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
                             .background(Theme.brand, in: Capsule())
+                    } else if downloaded {
+                        Text("Downloaded")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(.quaternary, in: Capsule())
                     }
                 }
                 Text(model.detail).font(.callout).foregroundStyle(.secondary)

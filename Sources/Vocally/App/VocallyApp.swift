@@ -34,10 +34,8 @@ struct VocallyApp: App {
         .menuBarExtraStyle(.window)
 
         Settings {
-            SettingsView()
+            SettingsWindow()
                 .environmentObject(controller)
-                .frame(width: 520)
-                .padding(20)
         }
     }
 }
