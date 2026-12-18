@@ -38,7 +38,12 @@ final class OverlayController {
     init(controller: DictationController) {
         self.controller = controller
         controller.live.$level
-            .sink { [weak self] level in MainActor.assumeIsolated { self?.model.levels.add(level) } }
+            .sink { [weak self] level in
+                MainActor.assumeIsolated {
+                    self?.model.levels.add(level)
+                    self?.model.hear(level)
+                }
+            }
             .store(in: &subscriptions)
         controller.live.$text
             .sink { [weak self] text in MainActor.assumeIsolated { self?.model.words = text } }
@@ -267,7 +272,17 @@ private final class OverlayModel: ObservableObject {
     /// The words heard so far.
     @Published var words = ""
     @Published private(set) var startedAt = Date()
+    /// Set when nothing at all has come from the microphone a few seconds into a recording: a muted or wrong input.
+    @Published private(set) var noSound = false
     let levels = LevelHistory()
+    /// Whether this recording has heard anything louder than a dead input.
+    private var heardSound = false
+    private var silenceCheck: DispatchWorkItem?
+    /// Just above nothing at all. Even a quiet room gives more (the level is RMS × 12, and room noise is around
+    /// 0.001–0.003 RMS); a muted microphone, or one that sends nothing, gives zeros. So a pause before speaking
+    /// doesn't set it off.
+    private static let soundLevel: Float = 0.006
+    private static let silenceDelay: TimeInterval = 4
     /// Where the pill and the card are in the panel's content view, which the mouse handling reads.
     var pillFrame: CGRect = .zero
     var cardFrame: CGRect = .zero
@@ -276,12 +291,33 @@ private final class OverlayModel: ObservableObject {
         startedAt = Date()
         transcribing = false
         levels.reset()
+        heardSound = false
+        noSound = false
+        silenceCheck?.cancel()
+        // Checked on a timer, not as levels come in: an input that sends nothing at all sends no levels either.
+        let check = DispatchWorkItem { [weak self] in
+            guard let self, !self.heardSound, !self.transcribing else { return }
+            withAnimation(OverlayView.morph) { self.noSound = true }
+            AccessibilityNotification.Announcement("Vocally can't hear your microphone").post()
+        }
+        silenceCheck = check
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.silenceDelay, execute: check)
+    }
+
+    func hear(_ level: Float) {
+        guard !heardSound, level >= Self.soundLevel else { return }
+        heardSound = true
+        silenceCheck?.cancel()
+        if noSound { withAnimation(OverlayView.morph) { noSound = false } }
     }
 
     func follow(_ phase: DictationController.Phase) {
         switch phase {
         case .recording: transcribing = false
-        case .transcribing: transcribing = true
+        case .transcribing:
+            transcribing = true
+            silenceCheck?.cancel()
+            noSound = false
         default: break
         }
     }
@@ -389,13 +425,17 @@ private struct OverlayView: View {
 
     var body: some View {
         VStack(alignment: alignment.horizontal, spacing: Theme.Spacing.sm) {
-            if !words.isEmpty {
+            if showsSilenceHint {
+                silenceHint
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.96, anchor: anchor)))
+            } else if !words.isEmpty {
                 caption
                     .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.96, anchor: anchor)))
             }
             pill
         }
         .animation(Self.morph, value: model.transcribing)
+        .animation(Self.morph, value: model.noSound)
         .scaleEffect(controller.pillSize.scale, anchor: anchor)
         .opacity(model.isShown ? controller.pillOpacity : 0)
         .scaleEffect(model.isShown || reduceMotion ? 1 : 0.9, anchor: anchor)
@@ -403,6 +443,35 @@ private struct OverlayView: View {
         .padding([.horizontal, .top], OverlayController.margin)
         .padding(.bottom, OverlayController.bottomGap)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
+    }
+
+    private var showsSilenceHint: Bool {
+        model.noSound && model.message == nil && !model.idle && !model.transcribing
+    }
+
+    /// Nothing is coming from the microphone: said in the card's place, so it's seen while there's time to fix it.
+    private var silenceHint: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 9) {
+            Image(systemName: "mic.slash.fill")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.orange)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Vocally can't hear you")
+                    .font(.system(size: 13, weight: .semibold))
+                Text("Check that your microphone isn't muted, or pick another input in System Settings → Sound.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.primary.opacity(0.75))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .frame(width: Self.cardWidth, alignment: .leading)
+        .hudSurface(RoundedRectangle(cornerRadius: Self.pillHeight / 2, style: .continuous))
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { model.cardFrame = $0 }
+        .onDisappear { model.cardFrame = .zero }
+        .accessibilityElement(children: .combine)
     }
 
     /// The words as they're heard. They dim while the final transcript is being made.

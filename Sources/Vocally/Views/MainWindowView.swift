@@ -647,7 +647,6 @@ private struct HistoryRow: View {
                 Text(highlighted)
                     .lineLimit(expanded ? nil : 3)
                     .lineSpacing(2)
-                    .textSelection(.enabled)
                 Text(details)
                     .font(.caption)
                     .foregroundStyle(.secondary)
