@@ -329,6 +329,21 @@ final class DictationController: ObservableObject {
         TextInserter.openAccessibilitySettings()
     }
 
+    /// True while a model is downloading: restarting then would cut the download off.
+    var isDownloadingModel: Bool {
+        if case .loadingModel(let p) = phase { return p > 0 && p < 1 }
+        return false
+    }
+
+    /// Restarts Vocally on request, e.g. when something seems stuck. A recording or transcription in progress
+    /// is thrown away first (which also resumes paused music); a model download is never interrupted.
+    func restart() {
+        guard !isDownloadingModel else { return }
+        log.notice("Restarting at the user's request")
+        cancel()
+        relaunch()
+    }
+
     /// Quits and starts a fresh copy of the app once this one has exited (so the hotkey is free again).
     /// `open -n`: for up to a second after the process exits, Launch Services can still list it as running,
     /// and a plain `open` then launches nothing. The loop has already waited for the exit, so -n never

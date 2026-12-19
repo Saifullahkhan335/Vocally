@@ -16,6 +16,10 @@ struct VocallyApp: App {
         .defaultSize(width: 860, height: 560)
         .commands {
             CommandGroup(replacing: .newItem) {}
+            CommandGroup(before: .appTermination) {
+                Button("Restart Vocally") { controller.restart() }
+                    .disabled(controller.isDownloadingModel)
+            }
             CommandMenu("Dictation") {
                 Button(controller.phase == .recording ? "Stop Dictation" : "Start Dictation") {
                     controller.toggleRecording(from: .window)

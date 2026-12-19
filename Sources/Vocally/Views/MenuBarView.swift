@@ -56,6 +56,13 @@ struct MenuBarView: View {
                 .keyboardShortcut(",")
                 .help("Settings (⌘,)")
                 Button {
+                    controller.restart()
+                } label: {
+                    Label("Restart Vocally", systemImage: "arrow.clockwise").labelStyle(.iconOnly)
+                }
+                .disabled(controller.isDownloadingModel)
+                .help(controller.isDownloadingModel ? "Restart Vocally (available once the model finishes downloading)" : "Restart Vocally")
+                Button {
                     NSApp.terminate(nil)
                 } label: {
                     Label("Quit Vocally", systemImage: "power").labelStyle(.iconOnly)
