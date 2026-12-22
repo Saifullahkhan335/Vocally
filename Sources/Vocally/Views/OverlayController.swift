@@ -1,6 +1,9 @@
 import AppKit
 import Combine
+import os
 import SwiftUI
+
+private let log = Logger(subsystem: "com.saifullahkhan.vocally", category: "overlay")
 
 /// A small floating pill near the bottom of the screen that shows recording state, with the words as they're heard
 /// in a card above it, without stealing focus from the app being dictated into. It's on the screen the pointer is on.
@@ -16,6 +19,9 @@ final class OverlayController {
     /// The pill springs up into place; leaving is quicker than arriving, so it gets out of the way.
     private static let entrance = Animation.spring(duration: 0.32, bounce: 0.18)
     private static let exitDuration: TimeInterval = 0.18
+    /// How long the pill may stay out of sight during a dictation before it's brought to the front again. Switching
+    /// Spaces hides it for about half a second, and that sorts itself out.
+    private static let hiddenGrace: TimeInterval = 1
 
     private var panel: NSPanel?
     private var hideWork: DispatchWorkItem?
@@ -31,6 +37,11 @@ final class OverlayController {
     private var active = false
     /// Where the pointer and the panel were when a drag of the pill began.
     private var dragStart: (mouse: NSPoint, origin: NSPoint)?
+    /// When the pill, though it's up, was first found out of sight: covered by something, or not on the screen at
+    /// all. Nil while it can be seen.
+    private var hiddenSince: TimeInterval?
+    /// Whether it has been brought to the front since it went out of sight.
+    private var broughtBack = false
     private let model = OverlayModel()
     private var subscriptions: Set<AnyCancellable> = []
     private unowned let controller: DictationController
@@ -53,6 +64,12 @@ final class OverlayController {
             .store(in: &subscriptions)
         model.dragChanged = { [weak self] in self?.dragChanged() }
         model.dragEnded = { [weak self] in self?.dragEnded() }
+        // On a switch to another Space, such as another app's full screen, the pill is brought to the front there.
+        _ = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.bringToFront() }
+        }
     }
 
     /// The idle pill is up between dictations when the user asked for it and hasn't hidden it for a while.
@@ -95,7 +112,11 @@ final class OverlayController {
         self.panel = panel
         position(panel)
         isPresented = true
+        hiddenSince = nil
+        broughtBack = false
         if panel.isVisible {
+            // Still brought to the front: another app's window may have come up over it since it was shown.
+            panel.orderFrontRegardless()
             withAnimation(Self.entrance) { model.isShown = true }
         } else {
             panel.ignoresMouseEvents = true
@@ -112,8 +133,67 @@ final class OverlayController {
                 guard let self, let panel = self.panel else { return }
                 self.position(panel)
                 self.updateMouseEvents()
+                self.keepInSight(panel)
             }
         }
+    }
+
+    /// Brings the pill, if it's up, to the front of the Space now on screen.
+    private func bringToFront() {
+        guard isPresented, let panel else { return }
+        position(panel)
+        panel.orderFrontRegardless()
+    }
+
+    /// Keeps the pill in sight while it's up. If something takes it off the screen, it's put straight back. During a
+    /// dictation, if it stays out of sight (behind another window, say), it's brought to the front again, and what
+    /// was in the way is logged.
+    private func keepInSight(_ panel: NSPanel) {
+        guard isPresented else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard panel.isVisible else {
+            if hiddenSince == nil {
+                hiddenSince = now
+                log.notice("The pill was taken off the screen; putting it back")
+            }
+            panel.orderFrontRegardless()
+            return
+        }
+        if panel.occlusionState.contains(.visible) || !active {
+            if let since = hiddenSince, broughtBack {
+                log.notice("The pill can be seen again \(now - since, format: .fixed(precision: 1)) s after it went out of sight")
+            }
+            hiddenSince = nil
+            broughtBack = false
+            return
+        }
+        guard let since = hiddenSince else {
+            hiddenSince = now
+            return
+        }
+        guard !broughtBack, now - since >= Self.hiddenGrace else { return }
+        broughtBack = true
+        log.notice("The pill has been out of sight for \(now - since, format: .fixed(precision: 1)) s; bringing it to the front. \(Self.surroundings(of: panel), privacy: .public)")
+        panel.orderFrontRegardless()
+    }
+
+    /// For the log: what might be keeping the pill out of sight.
+    private static func surroundings(of panel: NSPanel) -> String {
+        let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "none"
+        // Dozens during Mission Control or a Space switch.
+        let onScreen = (CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]])?.count ?? 0
+        let above = (CGWindowListCopyWindowInfo([.optionOnScreenAboveWindow], CGWindowID(panel.windowNumber)) as? [[String: Any]]) ?? []
+        // Window bounds here are measured down from the top of the main screen.
+        let top = NSScreen.screens.first?.frame.maxY ?? 0
+        let frame = panel.frame
+        let area = CGRect(x: frame.minX, y: top - frame.maxY, width: frame.width, height: frame.height)
+        let covering = above.compactMap { window -> String? in
+            guard let bounds = window[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary), rect.intersects(area) else { return nil }
+            return "\(window[kCGWindowOwnerName as String] as? String ?? "?") (level \(window[kCGWindowLayer as String] as? Int ?? 0))"
+        }
+        return "Front app: \(front). Screen: \(panel.screen?.localizedName ?? "none"), on this Space: \(panel.isOnActiveSpace). "
+            + "\(onScreen) windows on screen. Over the pill: \(covering.isEmpty ? "nothing" : covering.joined(separator: ", "))."
     }
 
     /// The panel is larger than the pill and the card, and its transparent part would otherwise catch clicks meant
@@ -159,6 +239,11 @@ final class OverlayController {
         mouseTimer = nil
         pointerInside = false
         isPresented = false
+        hiddenSince = nil
+        broughtBack = false
+        // A drag can't outlast the pill. One whose end never arrived would otherwise keep the pill where it was left,
+        // e.g. on a screen that's since been disconnected.
+        dragStart = nil
         guard let panel, panel.isVisible else { return }
         panel.ignoresMouseEvents = true
         withAnimation(.easeIn(duration: Self.exitDuration)) { model.isShown = false }
@@ -204,10 +289,15 @@ final class OverlayController {
             defer: false
         )
         panel.isFloatingPanel = true
-        // Full-screen apps cover windows at lower levels, the status bar's included.
-        panel.level = .screenSaver
-        // Stays up when Vocally goes to the background, e.g. right after dictation is started from the menu bar.
+        // Full-screen apps cover windows at lower levels, the status bar's included. Other apps' always-on-top
+        // windows go up to the screen saver's level (the Claude app keeps a full-screen one there), and at the same
+        // level whichever came up last is on top, so the pill goes on the next level up, the one for accessibility
+        // tools. Only the lock screen and the pointer are above it.
+        panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.assistiveTechHighWindow)))
+        // Stays up when Vocally goes to the background, e.g. right after dictation is started from the menu bar,
+        // and when Vocally is hidden along with other apps.
         panel.hidesOnDeactivate = false
+        panel.canHide = false
         panel.isOpaque = false
         panel.backgroundColor = .clear
         // The pill and the card change size inside the panel, so they draw their own shadows to match.
