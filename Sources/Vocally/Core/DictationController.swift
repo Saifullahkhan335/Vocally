@@ -107,6 +107,17 @@ final class DictationController: ObservableObject {
     @Published var pillPosition = PillPosition(rawValue: defaults.string(forKey: PrefKey.pillPosition) ?? "") ?? .center {
         didSet { Self.defaults.set(pillPosition.rawValue, forKey: PrefKey.pillPosition) }
     }
+    /// Where the pill was last dropped, used while `pillPosition` is `custom`.
+    @Published private var customPillSpot = PillSpot(stored: defaults.array(forKey: PrefKey.pillSpot)) ?? PillSpot(x: 0.5, y: 0) {
+        didSet { Self.defaults.set(customPillSpot.stored, forKey: PrefKey.pillSpot) }
+    }
+    var pillSpot: PillSpot { pillPosition.spot ?? customPillSpot }
+
+    /// Keeps the pill where it was dropped.
+    func placePill(at spot: PillSpot) {
+        customPillSpot = spot
+        pillPosition = .custom
+    }
     @Published var pillSize = PillSize(rawValue: defaults.string(forKey: PrefKey.pillSize) ?? "") ?? .medium {
         didSet { Self.defaults.set(pillSize.rawValue, forKey: PrefKey.pillSize) }
     }

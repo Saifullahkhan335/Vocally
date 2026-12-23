@@ -5,7 +5,7 @@ import SwiftUI
 
 private let log = Logger(subsystem: "com.saifullahkhan.vocally", category: "overlay")
 
-/// A small floating pill near the bottom of the screen that shows recording state, with the words as they're heard
+/// A small floating pill, near the bottom of the screen unless it was dragged elsewhere, that shows recording state, with the words as they're heard
 /// in a card above it, without stealing focus from the app being dictated into. It's on the screen the pointer is on.
 @MainActor
 final class OverlayController {
@@ -15,7 +15,10 @@ final class OverlayController {
     /// as possible of what's being written.
     static let bottomGap: CGFloat = 12
     /// Room for the card at the largest pill size.
-    private static let panelSize = NSSize(width: OverlayView.cardWidth * 1.2 + 2 * margin, height: 290)
+    static let contentWidth: CGFloat = OverlayView.cardWidth * 1.2
+    private static let panelSize = NSSize(width: contentWidth + 2 * margin, height: 290)
+    /// Dropped this close to one of the places along the bottom, the pill goes exactly there.
+    private static let snapDistance: CGFloat = 8
     /// The pill springs up into place; leaving is quicker than arriving, so it gets out of the way.
     private static let entrance = Animation.spring(duration: 0.32, bounce: 0.18)
     private static let exitDuration: TimeInterval = 0.18
@@ -131,6 +134,8 @@ final class OverlayController {
         mouseTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, let panel = self.panel else { return }
+                // In case the end of a drag never arrived.
+                if self.dragStart != nil, NSEvent.pressedMouseButtons & 1 == 0 { self.dragEnded() }
                 self.position(panel)
                 self.updateMouseEvents()
                 self.keepInSight(panel)
@@ -199,9 +204,10 @@ final class OverlayController {
     /// The panel is larger than the pill and the card, and its transparent part would otherwise catch clicks meant
     /// for the app underneath.
     private func updateMouseEvents() {
-        guard let panel, let host = panel.contentView else { return }
+        // At the edge of the screen the pointer can leave the pill behind; the drag still needs its events.
+        guard dragStart == nil, let panel, let host = panel.contentView else { return }
         let pointer = NSEvent.mouseLocation
-        pointerInside = [model.pillFrame, model.cardFrame].contains { frame in
+        pointerInside = ([model.pillFrame] + model.cardFrames.values).contains { frame in
             !frame.isEmpty && panel.convertToScreen(host.convert(frame, to: nil)).contains(pointer)
         }
         if panel.ignoresMouseEvents == pointerInside { panel.ignoresMouseEvents = !pointerInside }
@@ -321,14 +327,15 @@ final class OverlayController {
     private func position(_ panel: NSPanel) {
         guard dragStart == nil, let frame = pointerScreen?.visibleFrame else { return }
         let size = panel.frame.size
-        // The panel stands on the bottom of the screen, or on the Dock, with the pill just above that edge; the card
-        // grows upwards above the pill. At the left or right, the pill keeps to that edge of the panel.
-        let x = switch controller.pillPosition {
-        case .left: frame.minX
-        case .center: frame.midX - size.width / 2
-        case .right: frame.maxX - size.width
-        }
-        let origin = NSPoint(x: x, y: frame.minY)
+        let spot = controller.pillSpot
+        // `OverlayView` places the pill the same fraction of the way across the panel as the panel is across the
+        // screen. So the pill and the card stay on the screen at any width, and grow away from a nearby edge.
+        let x = frame.minX + spot.x * (frame.width - size.width)
+        // The edge of the pill that stays put as its height changes: the bottom one, or the top one in the upper half
+        // of the screen, where the card grows downwards below the pill.
+        let edge = frame.minY + Self.bottomGap + spot.y * (frame.height - 2 * Self.bottomGap)
+        let y = spot.isUpper ? edge + Self.bottomGap - size.height : edge - Self.bottomGap
+        let origin = NSPoint(x: x.rounded(), y: y.rounded())
         if panel.frame.origin != origin { panel.setFrameOrigin(origin) }
     }
 
@@ -337,26 +344,48 @@ final class OverlayController {
         return NSScreen.screens.first(where: { NSMouseInRect(pointer, $0.frame, false) }) ?? NSScreen.main
     }
 
-    /// The pill follows the pointer sideways while it's dragged.
+    /// The pill follows the pointer while it's dragged, onto other screens too, but not off the edge of one.
     private func dragChanged() {
-        guard let panel else { return }
+        guard isPresented, let panel, let area = pillArea else { return }
         let mouse = NSEvent.mouseLocation
         if dragStart == nil { dragStart = (mouse, panel.frame.origin) }
-        guard let start = dragStart else { return }
-        panel.setFrameOrigin(NSPoint(x: start.origin.x + mouse.x - start.mouse.x, y: start.origin.y))
+        guard let start = dragStart, let pill = pillOnScreen else { return }
+        var origin = NSPoint(x: start.origin.x + mouse.x - start.mouse.x, y: start.origin.y + mouse.y - start.mouse.y)
+        // Where the pill is within the panel, to keep the pill itself, not the panel, inside the area.
+        let inset = NSPoint(x: pill.minX - panel.frame.minX, y: pill.minY - panel.frame.minY)
+        origin.x = min(max(origin.x + inset.x, area.minX), area.maxX - pill.width) - inset.x
+        origin.y = min(max(origin.y + inset.y, area.minY), area.maxY - pill.height) - inset.y
+        panel.setFrameOrigin(origin)
     }
 
-    /// Dropped, the pill snaps to the left edge, the middle or the right edge, whichever third of the screen it's in.
+    /// Dropped, the pill stays where it is, for later dictations too.
     private func dragEnded() {
-        guard dragStart != nil, let panel, let host = panel.contentView, let frame = pointerScreen?.visibleFrame else {
-            dragStart = nil
-            return
-        }
+        guard dragStart != nil else { return }
         dragStart = nil
-        let pill = panel.convertToScreen(host.convert(model.pillFrame, to: nil))
-        let third = (pill.midX - frame.minX) / frame.width
-        controller.pillPosition = third < 1.0 / 3 ? .left : third > 2.0 / 3 ? .right : .center
+        guard let panel, let pill = pillOnScreen, let area = pillArea else { return }
+        let room = area.width - pill.width
+        let left = pill.minX - area.minX
+        let preset = PillPosition.presets.first { abs(left - ($0.spot?.x ?? 0) * room) <= Self.snapDistance }
+        if let preset, pill.minY - area.minY <= Self.snapDistance {
+            controller.pillPosition = preset
+        } else {
+            let edge = pill.midY > area.midY ? pill.maxY : pill.minY
+            controller.placePill(at: PillSpot(x: left / room, y: (edge - area.minY) / area.height))
+        }
+        // The pill's place in the panel changes along with the panel's on the screen; drawn first, so it doesn't jump.
+        panel.contentView?.layoutSubtreeIfNeeded()
+        panel.displayIfNeeded()
         position(panel)
+    }
+
+    private var pillOnScreen: NSRect? {
+        guard let panel, let host = panel.contentView, !model.pillFrame.isEmpty else { return nil }
+        return panel.convertToScreen(host.convert(model.pillFrame, to: nil))
+    }
+
+    /// Where on the pointer's screen the pill can go.
+    private var pillArea: NSRect? {
+        pointerScreen?.visibleFrame.insetBy(dx: Self.margin, dy: Self.bottomGap)
     }
 }
 
@@ -391,7 +420,7 @@ private final class OverlayModel: ObservableObject {
     private static let silenceDelay: TimeInterval = 4
     /// Where the pill and the card are in the panel's content view, which the mouse handling reads.
     var pillFrame: CGRect = .zero
-    var cardFrame: CGRect = .zero
+    var cardFrames: [UUID: CGRect] = [:]
 
     func startRecording() {
         startedAt = Date()
@@ -524,45 +553,47 @@ private struct OverlayView: View {
         model.message == nil && model.done == nil && !model.idle && controller.livePreview ? model.words : ""
     }
 
-    /// The pill and the card keep to the side of the screen the pill was dragged to.
-    private var alignment: Alignment {
-        switch controller.pillPosition {
-        case .left: .bottomLeading
-        case .center: .bottom
-        case .right: .bottomTrailing
-        }
-    }
+    private var spot: PillSpot { controller.pillSpot }
 
-    private var anchor: UnitPoint {
-        switch controller.pillPosition {
-        case .left: .bottomLeading
-        case .center: .bottom
-        case .right: .bottomTrailing
-        }
-    }
+    /// The point of the pill and the card that stays put as they change size.
+    private var anchor: UnitPoint { UnitPoint(x: spot.x, y: spot.isUpper ? 0 : 1) }
 
     var body: some View {
-        VStack(alignment: alignment.horizontal, spacing: Theme.Spacing.sm) {
-            if showsSilenceHint {
-                silenceHint
-                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.96, anchor: anchor)))
-            } else if !words.isEmpty {
-                caption
-                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.96, anchor: anchor)))
-            }
+        // The pill and the card line up as far along their widths as the pill is across the screen: at their left
+        // edges on the left, at their middles in the middle.
+        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+            if !spot.isUpper { card }
             pill
+                .alignmentGuide(.leading) { [x = spot.x] in $0.width * x }
+            if spot.isUpper { card }
         }
         .animation(Self.morph, value: model.transcribing)
         .animation(Self.morph, value: model.noSound)
         .scaleEffect(controller.pillSize.scale, anchor: anchor)
         .opacity(model.isShown ? controller.pillOpacity : 0)
         .scaleEffect(model.isShown || reduceMotion ? 1 : 0.9, anchor: anchor)
-        .offset(y: model.isShown || reduceMotion ? 0 : 8)
-        .padding([.horizontal, .top], OverlayController.margin)
-        .padding(.bottom, OverlayController.bottomGap)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
+        .offset(y: model.isShown || reduceMotion ? 0 : spot.isUpper ? -8 : 8)
+        .alignmentGuide(.leading) { [x = spot.x, width = OverlayController.contentWidth] in ($0.width - width) * x }
+        .frame(width: OverlayController.contentWidth, alignment: .leading)
+        .padding(spot.isUpper ? .top : .bottom, OverlayController.bottomGap)
+        .padding(spot.isUpper ? .bottom : .top, OverlayController.margin)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: spot.isUpper ? .top : .bottom)
         // A dark island in light and dark mode alike: it reads the same over any app, however bright or colourful.
         .environment(\.colorScheme, .dark)
+    }
+
+    /// The live words, or the hint about the microphone, next to the pill.
+    @ViewBuilder
+    private var card: some View {
+        if showsSilenceHint {
+            silenceHint
+                .alignmentGuide(.leading) { [x = spot.x] in $0.width * x }
+                .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.96, anchor: anchor)))
+        } else if !words.isEmpty {
+            caption
+                .alignmentGuide(.leading) { [x = spot.x] in $0.width * x }
+                .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.96, anchor: anchor)))
+        }
     }
 
     private var showsSilenceHint: Bool {
@@ -589,8 +620,7 @@ private struct OverlayView: View {
         .padding(.vertical, 11)
         .frame(width: Self.cardWidth, alignment: .leading)
         .hudSurface(RoundedRectangle(cornerRadius: Self.cardRadius, style: .continuous))
-        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { model.cardFrame = $0 }
-        .onDisappear { model.cardFrame = .zero }
+        .modifier(CardFrameReader())
         .accessibilityElement(children: .combine)
     }
 
@@ -603,8 +633,7 @@ private struct OverlayView: View {
             .padding(.bottom, 13)
             .frame(width: Self.cardWidth, alignment: .leading)
             .hudSurface(RoundedRectangle(cornerRadius: Self.cardRadius, style: .continuous))
-            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { model.cardFrame = $0 }
-            .onDisappear { model.cardFrame = .zero }
+            .modifier(CardFrameReader())
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(words)
     }
@@ -628,8 +657,9 @@ private struct OverlayView: View {
         .animation(Self.morph, value: model.idle)
         .animation(Self.morph, value: model.done)
         .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { model.pillFrame = $0 }
-        // Drag it to the left or right edge of the screen. A few points of slack leave clicks to the buttons.
-        .gesture(DragGesture(minimumDistance: 4, coordinateSpace: .global)
+        // Drag it anywhere on the screen, by its buttons too (the idle pill is all button), which a plain gesture
+        // would leave out. A few points of slack leave clicks to the buttons.
+        .highPriorityGesture(DragGesture(minimumDistance: 4, coordinateSpace: .global)
             .onChanged { _ in model.dragChanged() }
             .onEnded { _ in model.dragEnded() })
         .contextMenu {
@@ -637,7 +667,7 @@ private struct OverlayView: View {
                 Button("Hide for 1 Hour") { controller.snoozePill(for: 3600) }
                 Divider()
             }
-            ForEach(PillPosition.allCases) { position in
+            ForEach(PillPosition.presets) { position in
                 Toggle("Move to \(position.label)", isOn: Binding(get: { controller.pillPosition == position },
                                                                    set: { _ in controller.pillPosition = position }))
             }
@@ -695,6 +725,19 @@ private struct OverlayView: View {
         }
         .frame(width: Self.pillWidth, height: Self.pillHeight)
         .accessibilityElement(children: .combine)
+    }
+}
+
+/// Tells the mouse handling where a card is. Each card has its own entry: when one takes another's place, or the card
+/// moves to the pill's other side, the old one can go after the new one has come.
+private struct CardFrameReader: ViewModifier {
+    @EnvironmentObject var model: OverlayModel
+    @State private var id = UUID()
+
+    func body(content: Content) -> some View {
+        content
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { model.cardFrames[id] = $0 }
+            .onDisappear { model.cardFrames[id] = nil }
     }
 }
 

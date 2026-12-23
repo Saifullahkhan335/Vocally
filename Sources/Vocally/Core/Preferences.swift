@@ -99,6 +99,7 @@ enum PrefKey {
     static let livePreview = "livePreview"
     static let alwaysShowPill = "alwaysShowPill"
     static let pillPosition = "pillPosition"
+    static let pillSpot = "pillSpot"
     static let pillSize = "pillSize"
     static let pillOpacity = "pillOpacity"
     static let pillHiddenUntil = "pillHiddenUntil"
@@ -106,9 +107,12 @@ enum PrefKey {
     static let showInDock = "showInDock"
 }
 
-/// Where along the bottom of the screen the pill sits. Dragging it to an edge picks one.
-enum PillPosition: String, CaseIterable, Identifiable {
-    case left, center, right
+/// Where the pill sits: at one of three places along the bottom of the screen, or wherever it was dragged to.
+enum PillPosition: String, Identifiable {
+    case left, center, right, custom
+
+    /// The ones to pick from; `custom` comes from dragging the pill.
+    static let presets: [PillPosition] = [.left, .center, .right]
 
     var id: String { rawValue }
     var label: String {
@@ -116,8 +120,40 @@ enum PillPosition: String, CaseIterable, Identifiable {
         case .left: "Left"
         case .center: "Center"
         case .right: "Right"
+        case .custom: "Custom"
         }
     }
+    /// The spot a preset stands for; nil for `custom`.
+    var spot: PillSpot? {
+        switch self {
+        case .left: PillSpot(x: 0, y: 0)
+        case .center: PillSpot(x: 0.5, y: 0)
+        case .right: PillSpot(x: 1, y: 0)
+        case .custom: nil
+        }
+    }
+}
+
+/// A place on the screen as fractions of the room the pill has, so it carries over to screens of other sizes: `x` from
+/// the left edge (0) to the right (1), `y` from the bottom (0) to the top (1).
+struct PillSpot: Equatable {
+    var x: CGFloat
+    var y: CGFloat
+
+    /// In the upper half of the screen the live words go below the pill instead of above it.
+    var isUpper: Bool { y > 0.5 }
+
+    init(x: CGFloat, y: CGFloat) {
+        self.x = min(max(x, 0), 1)
+        self.y = min(max(y, 0), 1)
+    }
+
+    init?(stored: Any?) {
+        guard let values = stored as? [Double], values.count == 2, values.allSatisfy(\.isFinite) else { return nil }
+        self.init(x: values[0], y: values[1])
+    }
+
+    var stored: [Double] { [Double(x), Double(y)] }
 }
 
 enum PillSize: String, CaseIterable, Identifiable {

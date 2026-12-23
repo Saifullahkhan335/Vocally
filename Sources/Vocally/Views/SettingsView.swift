@@ -232,13 +232,15 @@ private struct PillSettings: View {
             Text("Floating pill")
         } footer: {
             SettingsFootnote(controller.showOverlay
-                ? "Live preview shows what you're saying above the pill. When the pill stays on screen, click it to start dictating, drag it to an edge to move it, or right-click it to hide it for an hour."
+                ? "Live preview shows what you're saying above the pill. When the pill stays on screen, click it to start dictating or right-click it to hide it for an hour."
                 : "With the pill off, the menu bar icon still shows when Vocally is listening.")
         }
 
         Section {
             Picker(selection: $controller.pillPosition) {
-                ForEach(PillPosition.allCases) { Text($0.label).tag($0) }
+                ForEach(PillPosition.presets) { Text($0.label).tag($0) }
+                // Only there once the pill has been dragged somewhere.
+                if controller.pillPosition == .custom { Text(PillPosition.custom.label).tag(PillPosition.custom) }
             } label: {
                 SettingLabel("Position", symbol: "arrow.left.and.right", color: .teal)
             }
@@ -261,6 +263,8 @@ private struct PillSettings: View {
             }
         } header: {
             Text("Appearance")
+        } footer: {
+            SettingsFootnote("Drag the pill anywhere on the screen and it stays there. Pick Left, Center or Right to put it back at the bottom.")
         }
         .disabled(!controller.showOverlay)
 
